@@ -1,0 +1,2 @@
+sites:
+  - {id: site-a, hosts: [a.test], upstream: "http://a:80", max_active: 10, waiting_page: {status: 418}}

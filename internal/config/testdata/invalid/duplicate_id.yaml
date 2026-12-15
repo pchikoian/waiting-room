@@ -1,0 +1,3 @@
+sites:
+  - {id: site-a, hosts: [a.test], upstream: "http://a:80", max_active: 10}
+  - {id: site-a, hosts: [b.test], upstream: "http://b:80", max_active: 10}

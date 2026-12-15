@@ -3,11 +3,13 @@
 
 x-go: &go
   image: golang:1.27
+  depends_on:
+    cache-init: {condition: service_completed_successfully}
   working_dir: /src
   user: "${UID:-1000}:${GID:-1000}"
   volumes:
     - .:/src
-    - ./.cache:/cache
+    - go-cache:/cache   # Docker volume (on Docker's disk), not in the repo
   environment: &go-env
     HOME: /tmp
     GOCACHE: /cache/build
@@ -17,7 +19,11 @@ x-go: &go
 x-wr: &wr
   <<: *go
   command: go run ./cmd/waiting-room
-  depends_on: [redis, upstream-a, upstream-b]
+  depends_on:
+    cache-init: {condition: service_completed_successfully}
+    redis: {condition: service_started}
+    upstream-a: {condition: service_started}
+    upstream-b: {condition: service_started}
   environment: &wr-env
     <<: *go-env
     LISTEN_ADDR: ":8080"
@@ -29,6 +35,13 @@ x-wr: &wr
     TRUSTED_PROXIES: 0.0.0.0/0
 
 services:
+  # New volumes are root-owned; hand the Go cache to the dev user once.
+  cache-init:
+    image: golang:1.27
+    user: "0:0"
+    volumes: [go-cache:/cache]
+    command: chown ${UID:-1000}:${GID:-1000} /cache
+
   # Toolbox for go commands: docker compose run --rm dev go test ./...
   dev:
     <<: *go
@@ -57,6 +70,7 @@ services:
     ports: ["8080:80"]
     volumes:
       - ./deploy/nginx/dev.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/dev/custom-wait:/usr/share/nginx/custom-wait:ro
     depends_on: [wr1, wr2]
 
   prometheus:
@@ -66,3 +80,6 @@ services:
       - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
     depends_on: [wr1, wr2]
+
+volumes:
+  go-cache:

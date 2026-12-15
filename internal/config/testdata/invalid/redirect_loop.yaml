@@ -1,0 +1,3 @@
+# Redirecting to the site's own host would be gated again: endless loop.
+sites:
+  - {id: site-a, hosts: [a.test], upstream: "http://a:80", max_active: 10, waiting_page: {redirect_url: "https://A.test/wait"}}

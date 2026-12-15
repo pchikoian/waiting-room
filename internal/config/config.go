@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -103,10 +104,21 @@ func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
-// WaitingPage customises a site's waiting page.
+// WaitingPage customises what users see when they can't get in yet.
 type WaitingPage struct {
 	Title   string `yaml:"title"`
 	Message string `yaml:"message"`
+	// Status is the HTTP status for the built-in waiting page and for
+	// turned-away API calls: 429 (default), 503 or 200. A Redis outage is
+	// always 503.
+	Status int `yaml:"status"`
+	// RedirectURL, if set, sends waiting browsers to this page (302) instead
+	// of the built-in one, adding position, eta_seconds, reason, site and
+	// return (the URL to retry) as query parameters. It must not be on one of
+	// the site's own hosts (that would loop).
+	RedirectURL string `yaml:"redirect_url"`
+
+	Redirect *url.URL `yaml:"-"`
 }
 
 // Site is one protected site.
@@ -192,6 +204,22 @@ func ParseSites(b []byte) ([]Site, error) {
 			errs = append(errs, fmt.Errorf("%s: upstream must be an http(s) URL", where))
 		}
 		s.UpstreamURL = u
+		switch s.WaitingPage.Status {
+		case 200, 429, 503:
+		default:
+			errs = append(errs, fmt.Errorf("%s: waiting_page.status must be 429, 503 or 200", where))
+		}
+		if v := s.WaitingPage.RedirectURL; v != "" {
+			ru, err := url.Parse(v)
+			switch {
+			case err != nil || (ru.Scheme != "http" && ru.Scheme != "https") || ru.Host == "":
+				errs = append(errs, fmt.Errorf("%s: waiting_page.redirect_url must be an absolute http(s) URL", where))
+			case slices.Contains(s.Hosts, NormalizeHost(ru.Host)):
+				errs = append(errs, fmt.Errorf("%s: waiting_page.redirect_url must not be on the site's own host (redirect loop)", where))
+			default:
+				s.WaitingPage.Redirect = ru
+			}
+		}
 		if s.MaxActive <= 0 {
 			errs = append(errs, fmt.Errorf("%s: max_active must be > 0", where))
 		}
@@ -223,6 +251,9 @@ func applyDefaults(s *Site) {
 	}
 	if s.QueueAbandonTTL == 0 {
 		s.QueueAbandonTTL = Duration(60 * time.Second)
+	}
+	if s.WaitingPage.Status == 0 {
+		s.WaitingPage.Status = 429
 	}
 	if s.WaitingPage.Title == "" {
 		s.WaitingPage.Title = "You are in the queue"

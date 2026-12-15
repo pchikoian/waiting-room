@@ -1,0 +1,2 @@
+sites:
+  - {id: Site_A, hosts: [a.test], upstream: "http://a:80", max_active: 10}

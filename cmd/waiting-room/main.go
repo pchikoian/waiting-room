@@ -25,13 +25,16 @@ import (
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(log); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, log); err != nil {
 		log.Error("fatal", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger) error {
+// run serves until ctx is cancelled, then shuts down gracefully.
+func run(ctx context.Context, log *slog.Logger) error {
 	env, err := config.LoadEnv()
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
@@ -40,9 +43,6 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("sites: %w", err)
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	rdb := redis.NewClient(&redis.Options{
 		Addr: env.RedisAddr, Password: env.RedisPassword, DB: env.RedisDB,

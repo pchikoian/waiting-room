@@ -50,6 +50,15 @@ sites:
     hosts: [b.test]
     upstream: ` + up.URL + `
     max_active: 1
+    waiting_page:
+      status: 503
+  - id: site-c
+    hosts: [c.test]
+    upstream: ` + up.URL + `
+    max_active: 1
+    admit_rate_per_min: 60
+    waiting_page:
+      redirect_url: https://wait.example.test/queue?brand=c
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -134,7 +143,7 @@ func TestAdmitThenQueueThenAdmit(t *testing.T) {
 
 	// Site is full: Bob gets the waiting page at position 1.
 	resp, body = bob.get("/", html)
-	if resp.StatusCode != 200 || !strings.Contains(body, "/__wr/status") {
+	if resp.StatusCode != http.StatusTooManyRequests || !strings.Contains(body, "/__wr/status") {
 		t.Fatalf("bob should see waiting page, got %d %q", resp.StatusCode, body[:min(80, len(body))])
 	}
 	var st struct {
@@ -164,11 +173,39 @@ func TestAPIRequestsDontEnqueue(t *testing.T) {
 	<-e.upstream
 	api := e.browser(t, "a.test")
 	resp, body := api.get("/api/x", "application/json")
-	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" {
 		t.Fatalf("api: %d %s", resp.StatusCode, body)
+	}
+	// Not queued, so no misleading position/eta: just "full".
+	if strings.TrimSpace(body) != `{"status":"full"}` {
+		t.Fatalf("api body = %s", body)
 	}
 	if _, q, _ := e.srv.Store.Stats(t.Context(), "site-a"); q != 0 {
 		t.Fatalf("API call joined the queue: %d", q)
+	}
+}
+
+func TestStatusWithoutTicketDoesNotEnqueue(t *testing.T) {
+	e := setup(t)
+	e.browser(t, "a.test").get("/", html) // fill the site
+	<-e.upstream
+	for range 3 {
+		_, body := e.browser(t, "a.test").get("/__wr/status", "application/json")
+		if !strings.Contains(body, `"queued":false`) || strings.Contains(body, "position") {
+			t.Fatalf("status without ticket = %s", body)
+		}
+	}
+	if _, q, _ := e.srv.Store.Stats(t.Context(), "site-a"); q != 0 {
+		t.Fatalf("status polling without a ticket created %d queue entries", q)
+	}
+
+	// A queued API client (has a ticket) gets its place and an estimate.
+	b := e.browser(t, "a.test")
+	b.get("/", html) // joins the queue as a browser
+	resp, body := b.get("/api/x", "application/json")
+	if resp.StatusCode != http.StatusTooManyRequests || !strings.Contains(body, `"position":1`) ||
+		!strings.Contains(body, `"status":"queued"`) {
+		t.Fatalf("queued api client = %d %s", resp.StatusCode, body)
 	}
 }
 
@@ -267,7 +304,7 @@ func TestAdminAndMetrics(t *testing.T) {
 
 	// Paused: a newcomer is held even though there is capacity.
 	resp, body := e.browser(t, "a.test").get("/", html)
-	if resp.StatusCode != 200 || !strings.Contains(body, "paused") {
+	if resp.StatusCode != http.StatusTooManyRequests || !strings.Contains(body, "paused") {
 		t.Fatalf("paused site let user in: %q", body[:min(100, len(body))])
 	}
 	if code, _ := do("DELETE", "/__wr/admin/sites/site-a/config", "", "secret"); code != 200 {
@@ -285,6 +322,64 @@ func TestAdminAndMetrics(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("metrics missing %s", want)
 		}
+	}
+}
+
+func TestCustomStatus(t *testing.T) {
+	e := setup(t)
+	e.browser(t, "b.test").get("/", html) // fill site-b (status: 503)
+	<-e.upstream
+	if resp, _ := e.browser(t, "b.test").get("/", html); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("site-b waiting page status = %d, want 503", resp.StatusCode)
+	}
+	if resp, _ := e.browser(t, "b.test").get("/api", "application/json"); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("site-b api status = %d, want 503", resp.StatusCode)
+	}
+}
+
+func TestRedirectToCustomWaitingPage(t *testing.T) {
+	e := setup(t)
+	e.browser(t, "c.test").get("/", html) // fill site-c
+	<-e.upstream
+
+	bob := e.browser(t, "c.test")
+	bob.c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, _ := bob.get("/event/42?seat=A1", html)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want 302", resp.StatusCode)
+	}
+	loc, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := loc.Query()
+	if loc.Host != "wait.example.test" || loc.Path != "/queue" || q.Get("brand") != "c" {
+		t.Fatalf("redirect target = %s", loc)
+	}
+	want := map[string]string{
+		"site": "site-c", "reason": "queued", "position": "1", "eta_seconds": "1",
+		"return": "http://c.test/event/42?seat=A1",
+	}
+	for k, v := range want {
+		if q.Get(k) != v {
+			t.Errorf("%s = %q, want %q", k, q.Get(k), v)
+		}
+	}
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Error("redirect must not be cached")
+	}
+
+	// The ticket cookie came with the redirect; retrying "return" later gets in.
+	e.mr.SetTime(time.Now().Add(11 * time.Minute)) // first user idles out
+	resp, body := bob.get("/event/42?seat=A1", html)
+	if resp.StatusCode != 200 || body != "upstream:c.test" {
+		t.Fatalf("retry after slot freed: %d %q", resp.StatusCode, body)
+	}
+	<-e.upstream
+
+	// API calls are never redirected (bob is inside, so the site is full).
+	if resp, _ := e.browser(t, "c.test").get("/api", "application/json"); resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("api status = %d, want 429", resp.StatusCode)
 	}
 }
 

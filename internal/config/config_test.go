@@ -1,6 +1,7 @@
 package config
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +23,8 @@ sites:
 	if s.Hosts[0] != "tickets-a.example.com" || s.Hosts[1] != "a.example.com" {
 		t.Errorf("hosts not normalized: %v", s.Hosts)
 	}
-	if s.AdmitBurst != 20 || time.Duration(s.SessionIdleTTL) != 10*time.Minute || !s.KeepHost() {
+	if s.AdmitBurst != 20 || time.Duration(s.SessionIdleTTL) != 10*time.Minute || !s.KeepHost() ||
+		s.WaitingPage.Status != 429 || s.WaitingPage.Redirect != nil {
 		t.Errorf("defaults not applied: %+v", s)
 	}
 }
@@ -73,5 +75,63 @@ func TestLoadEnvRequiresSecret(t *testing.T) {
 	e, err := LoadEnv()
 	if err != nil || len(e.TrustedProxies) != 2 {
 		t.Fatalf("env = %+v, %v", e, err)
+	}
+}
+
+func TestLoadSitesFixture(t *testing.T) {
+	sites, err := LoadSites("testdata/sites.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sites) != 3 {
+		t.Fatalf("got %d sites, want 3", len(sites))
+	}
+	byID := map[string]Site{}
+	for _, s := range sites {
+		byID[s.ID] = s
+	}
+
+	ch := byID["concert-hall"]
+	if len(ch.Hosts) != 2 || ch.AdmitBurst != 50 || time.Duration(ch.SessionMaxTTL) != 90*time.Minute ||
+		ch.WaitingPage.Title != "Concert Hall: Summer Tour 2027" {
+		t.Errorf("concert-hall = %+v", ch)
+	}
+	fc := byID["football-club"]
+	if fc.KeepHost() || fc.AdmitRatePerMin != 0 || fc.AdmitBurst != 1 ||
+		time.Duration(fc.QueueAbandonTTL) != 2*time.Minute || fc.UpstreamURL.Scheme != "https" {
+		t.Errorf("football-club = %+v", fc)
+	}
+	if fc.WaitingPage.Status != 503 || fc.WaitingPage.Redirect == nil || fc.WaitingPage.Redirect.Host != "wait.football-club.test" {
+		t.Errorf("football-club waiting page = %+v", fc.WaitingPage)
+	}
+	if ch.WaitingPage.Status != 429 {
+		t.Errorf("default status = %d, want 429", ch.WaitingPage.Status)
+	}
+	if fc.WaitingPage.Title == "" || fc.WaitingPage.Message == "" {
+		t.Error("default waiting page text not applied")
+	}
+	th := byID["theatre-42"]
+	if th.Hosts[0] != "theatre-42.test" || th.AdmitBurst != 5 {
+		t.Errorf("theatre-42 = %+v", th)
+	}
+}
+
+func TestLoadSitesInvalidFixtures(t *testing.T) {
+	files, err := filepath.Glob("testdata/invalid/*.yaml")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no fixtures: %v", err)
+	}
+	for _, f := range files {
+		t.Run(filepath.Base(f), func(t *testing.T) {
+			if _, err := LoadSites(f); err == nil {
+				t.Error("expected validation error")
+			}
+		})
+	}
+}
+
+func TestLoadSitesMissingFile(t *testing.T) {
+	if _, err := LoadSites("testdata/does-not-exist.yaml"); err == nil {
+		t.Fatal("expected error")
 	}
 }

@@ -53,10 +53,17 @@ fairly (FIFO).
    - Queue empty, a slot free and a rate token available → admit now (set
      `wr_session`, proxy).
    - Otherwise, for an HTML navigation (GET/HEAD accepting `text/html`) → give
-     a signed `wr_ticket` cookie, add to the queue, and serve the waiting page
-     (`200`, `Cache-Control: no-store`).
-   - Otherwise (API/non-GET, no cookie) → `503` JSON + `Retry-After`, **not**
-     queued, so bots and API calls can't flood the queue.
+     a signed `wr_ticket` cookie, add to the queue, and either serve the
+     built-in waiting page with `waiting_page.status` (default **429**;
+     429/503/200 allowed), or, if `waiting_page.redirect_url` is set, `302` to
+     the site's own custom page with `site`, `reason`, `position`,
+     `eta_seconds` and `return` query params. All with `Cache-Control: no-store`.
+   - Otherwise (API/non-GET, no cookie; plain `curl` sends `Accept: */*` and
+     counts as this) → `429` `{"status":"full"}` + `Retry-After`, **not**
+     queued, so bots and API calls can't flood the queue. API calls are never
+     redirected and use `waiting_page.status` too. Non-HTML JSON
+     `status` is `queued` (with `position`, `eta_seconds`), `full`, `paused` or
+     `unavailable`.
 3. Waiting page polls `GET /__wr/status` every ~5 s → `{position, eta_seconds, admitted}`.
    When admitted, the response sets `wr_session` and the page reloads the
    original URL.
@@ -90,17 +97,36 @@ All admit/enqueue/touch/cleanup logic runs in **Lua scripts** so it stays
 atomic across instances. A script only touches one site's keys. Scripts return
 how many sessions or tickets they expired, so those counts can feed metrics.
 
+## Custom waiting page (redirect_url)
+
+- The custom page must send users back to `return` more often than
+  `queue_abandon_ttl`, or they lose their place. Each return re-polls: admit,
+  or redirect again with an updated position.
+- `redirect_url` on one of the site's own hosts is rejected at config load
+  (it would be gated again: redirect loop).
+- `return` is built as `scheme://Host + RequestURI`. The scheme comes from TLS
+  or a trusted `X-Forwarded-Proto`, so nginx must pass `Host` with any
+  non-standard port (dev uses `$http_host` for `:8080`).
+- Example page: `deploy/dev/custom-wait/index.html`, served by dev nginx at
+  `wait.localhost:8080`; site-b redirects there.
+
 ## Redis failure mode
 
 Users with a validly signed, unexpired `wr_session` cookie keep passing (checked
-locally). New users get the waiting page / `503`. Never let unlimited new
+locally). New users get the built-in page or JSON with status `503` (an
+outage, not "too many requests"), or the custom-page redirect (302) with
+`reason=unavailable`. Never let unlimited new
 traffic through to the ticket system when Redis is down.
 
 ## Endpoints
 
 Public listener (`LISTEN_ADDR`, behind nginx):
 
-- `GET /__wr/status`: queue position / admission (waiting page polling).
+- `GET /__wr/status`: `{admitted, queued, position, eta_seconds, paused}` for
+  the waiting page's polling. Only a request with a ticket cookie can (re-)join
+  the queue here. Without one it never creates queue entries (`queued:false`).
+  `eta_seconds` is `null` when not queued, when paused, or when the site has no
+  admission rate (`admit_rate_per_min: 0`).
   Any other `/__wr/*` path → 404.
 - `/healthz`, `/readyz` only for unknown hosts (LB checks by IP). On a site's
   host they are proxied like any path.
@@ -137,7 +163,7 @@ kept low-cardinality: `site`, plus a small fixed set (`via`, `code` class,
 | `waiting_room_proxy_requests_total` | counter | site, code=`2xx`..`5xx` | Requests proxied to upstream |
 | `waiting_room_proxy_duration_seconds` | histogram | site | Upstream response time |
 | `waiting_room_upstream_errors_total` | counter | site | Upstream unreachable/timeouts (proxy error handler) |
-| `waiting_room_rejected_total` | counter | site, reason=`queued`\|`redis_down`\|`paused`\|`unknown_host` | Requests served the waiting page / 503 / 404 instead of proxied |
+| `waiting_room_rejected_total` | counter | site, reason=`queued`\|`full`\|`redis_down`\|`paused`\|`unknown_host` | Requests served the waiting page / 503 / 404 instead of proxied |
 | `waiting_room_redis_errors_total` | counter | op | Failed Redis calls |
 | `waiting_room_redis_duration_seconds` | histogram | op | Redis/Lua call latency |
 | plus Go runtime and process collectors | | | |
@@ -202,6 +228,11 @@ Libraries: `github.com/redis/go-redis/v9`, `github.com/prometheus/client_golang`
 - Upstream never sees `wr_*` cookies. `X-Forwarded-*` from `TRUSTED_PROXIES`
   are kept, otherwise replaced. `preserve_host` (default true) sends the
   original Host upstream.
+- Limit scenarios: `internal/server/limit_test.go` runs two instances on one
+  miniredis: over-limit users get the waiting room, a concurrent burst admits
+  exactly `max_active`, and the queue drains front-first.
+- Test fake data: `internal/config/testdata/sites.yaml` (3 fake sites) and
+  `testdata/invalid/*.yaml` (each must fail validation; add a file per new rule).
 - Tests: miniredis's `FastForward` does **not** move Lua `TIME`. Use
   `SetTime` (see the `clock` helper in `internal/store/store_test.go`).
 
@@ -217,19 +248,22 @@ Libraries: `github.com/redis/go-redis/v9`, `github.com/prometheus/client_golang`
 
 All Go commands run in the `golang:1.27` image. Don't use the host Go
 (it's an old 1.22 via goenv). Source is bind-mounted at `/src`, and the Go
-module and build caches live in `./.cache` (git-ignored). Containers run as your
+module and build caches live in the Docker volume `go-cache` (on Docker's disk
+`/opt2`, because the root disk is small). The one-shot `cache-init` service
+chowns it for your UID. Containers run as your
 UID/GID, so created files stay owned by you.
 
 | Task | Command |
 |---|---|
 | Run any go command | `docker compose run --rm dev go <args>` |
-| Tests / race / vet / fmt / tidy | `make test`, `make race`, `make lint`, `make fmt`, `make tidy` |
+| Tests / race / coverage / vet / fmt / tidy | `make test`, `make race`, `make cover`, `make lint`, `make fmt`, `make tidy` |
 | Shell in the Go container | `make shell` |
 | List all targets | `make` (default goal is `help`) |
 | Start full stack | `make up` (`docker compose up -d`) |
 | Follow service logs | `make logs` |
 | Restart instances after code changes | `make restart` |
 | Build production image | `make image` |
+| Watch users hit the limit live | `make simulate` (`USERS=8 SITE=site-b make simulate`) |
 | Stop | `make down` |
 
 Stack (`docker-compose.yml`):

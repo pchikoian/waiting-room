@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
@@ -134,8 +135,10 @@ func (s *Server) gate(w http.ResponseWriter, r *http.Request, st *site.Site) {
 		s.reject(w, r, st, "redis_down", 0)
 	case st.Limits().Paused:
 		s.reject(w, r, st, "paused", o.position)
-	default:
+	case o.position > 0:
 		s.reject(w, r, st, "queued", o.position)
+	default: // full, and this request was not allowed to join the queue
+		s.reject(w, r, st, "full", 0)
 	}
 }
 
@@ -215,15 +218,19 @@ func (s *Server) countCleanup(site string, res store.Result) {
 }
 
 // status is polled by the waiting page.
+// Only a request that already holds a ticket cookie may (re-)join the queue
+// here; without one, polling this endpoint must not create queue entries.
 func (s *Server) status(w http.ResponseWriter, r *http.Request, st *site.Site) {
-	o := s.decide(w, r, st, true)
+	_, hasTicket := s.readToken(r, ticketCookie(st.ID()), token.Ticket, st.ID())
+	o := s.decide(w, r, st, hasTicket)
 	resp := struct {
 		Admitted   bool   `json:"admitted"`
+		Queued     bool   `json:"queued"`
 		Position   int64  `json:"position,omitempty"`
 		ETASeconds *int64 `json:"eta_seconds"`
 		Paused     bool   `json:"paused,omitempty"`
 		Error      string `json:"error,omitempty"`
-	}{Admitted: o.admitted, Position: o.position, Paused: st.Limits().Paused}
+	}{Admitted: o.admitted, Queued: o.position > 0, Position: o.position, Paused: st.Limits().Paused}
 	code := http.StatusOK
 	if o.redisErr {
 		code, resp.Error = http.StatusServiceUnavailable, "unavailable"
@@ -233,21 +240,34 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request, st *site.Site) {
 	writeJSON(w, code, resp)
 }
 
-// reject serves the waiting page (HTML) or a 503 (anything else).
+// reject answers a request that can't reach the upstream yet: a redirect to
+// the site's custom waiting page, the built-in waiting page (HTML), or JSON.
+// The status is the site's waiting_page.status (default 429); a Redis outage
+// is always 503.
 func (s *Server) reject(w http.ResponseWriter, r *http.Request, st *site.Site, reason string, pos int64) {
 	s.Metrics.Rejected.WithLabelValues(st.ID(), reason).Inc()
 	l := st.Limits()
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Retry-After", "5")
-	if !wantsHTML(r) {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"status": reason, "position": pos, "eta_seconds": eta(pos, l),
-		})
-		return
-	}
-	code := http.StatusOK // a queued user is being served correctly
+	code := st.Cfg.WaitingPage.Status
 	if reason == "redis_down" {
 		code = http.StatusServiceUnavailable
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Retry-After", "5")
+	if wantsHTML(r) && st.Cfg.WaitingPage.Redirect != nil {
+		http.Redirect(w, r, s.redirectURL(r, st, reason, pos, eta(pos, l)), http.StatusFound)
+		return
+	}
+	if !wantsHTML(r) {
+		// status: queued | full (not queued) | paused | unavailable (Redis down)
+		body := map[string]any{"status": reason}
+		if reason == "redis_down" {
+			body["status"] = "unavailable"
+		}
+		if pos > 0 {
+			body["position"], body["eta_seconds"] = pos, eta(pos, l)
+		}
+		writeJSON(w, code, body)
+		return
 	}
 	data := struct {
 		Title, Message, ETA string
@@ -261,6 +281,31 @@ func (s *Server) reject(w http.ResponseWriter, r *http.Request, st *site.Site, r
 			s.Log.Error("render waiting page", "err", err)
 		}
 	}
+}
+
+// redirectURL builds the custom waiting page URL. "return" is the URL the
+// user asked for; the custom page sends them back there to retry (their
+// ticket cookie is already set on this site's host).
+func (s *Server) redirectURL(r *http.Request, st *site.Site, reason string, pos int64, etaSec *int64) string {
+	u := *st.Cfg.WaitingPage.Redirect
+	scheme := "http"
+	if s.isHTTPS(r) {
+		scheme = "https"
+	}
+	if reason == "redis_down" {
+		reason = "unavailable"
+	}
+	q := u.Query()
+	q.Set("site", st.ID())
+	q.Set("reason", reason)
+	q.Set("position", strconv.FormatInt(pos, 10))
+	q.Set("eta_seconds", "")
+	if etaSec != nil {
+		q.Set("eta_seconds", strconv.FormatInt(*etaSec, 10))
+	}
+	q.Set("return", scheme+"://"+r.Host+r.URL.RequestURI())
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // eta estimates seconds until admission from the admission rate.

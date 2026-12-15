@@ -1,0 +1,30 @@
+# Fake multi-site config used by tests. Hosts and upstreams are not real.
+sites:
+  - id: concert-hall
+    hosts: [tickets.concert-hall.test, www.concert-hall.test]
+    upstream: http://10.20.0.11:8080
+    max_active: 1500
+    admit_rate_per_min: 300
+    session_idle_ttl: 15m
+    session_max_ttl: 90m
+    waiting_page:
+      title: "Concert Hall: Summer Tour 2027"
+      message: "Tickets are in high demand. Hold tight, we'll let you in shortly."
+
+  - id: football-club
+    hosts: [shop.football-club.test]
+    upstream: https://ticketing.football-club.internal
+    preserve_host: false
+    max_active: 800
+    admit_rate_per_min: 0          # no rate limit, only max_active
+    queue_abandon_ttl: 2m
+    waiting_page:
+      status: 503
+      redirect_url: https://wait.football-club.test/queue?lang=en
+
+  - id: theatre-42
+    hosts: [theatre-42.test:8443]  # port is stripped
+    upstream: http://theatre-backend:9000
+    max_active: 50
+    admit_rate_per_min: 30
+    admit_burst: 5

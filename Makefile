@@ -4,7 +4,7 @@ export GID := $(shell id -g)
 DEV := docker compose run --rm dev
 
 .DEFAULT_GOAL := help
-.PHONY: help up down restart logs ps test race lint fmt tidy shell image
+.PHONY: help up down restart logs ps simulate test race cover lint fmt tidy shell image
 
 help: ## show this help
 	@echo "Usage: make <target>"
@@ -21,10 +21,14 @@ logs: ## follow waiting-room logs
 	docker compose logs -f wr1 wr2
 ps: ## show dev stack status
 	docker compose ps
+simulate: ## send USERS (default 6) new users at SITE (default site-a) in the dev stack
+	./scripts/simulate-limit.sh
 test: ## run tests
 	$(DEV) go test ./...
 race: ## run tests with race detector
 	$(DEV) go test -race ./...
+cover: ## run tests with coverage summary per package
+	$(DEV) go test -cover ./...
 lint: ## run go vet
 	$(DEV) go vet ./...
 fmt: ## format code with gofmt

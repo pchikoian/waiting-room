@@ -10,7 +10,7 @@ sites:
     session_max_ttl: 10m
     queue_abandon_ttl: 30s
     waiting_page:
-      title: "Site A"
+      title: "Site A"          # built-in waiting page, default status 429
   - id: site-b
     hosts: [site-b.localhost]
     upstream: http://upstream-b:80
@@ -22,3 +22,5 @@ sites:
     queue_abandon_ttl: 60s
     waiting_page:
       title: "Site B"
+      # Send waiting users to a custom page instead (deploy/dev/custom-wait).
+      redirect_url: http://wait.localhost:8080/
