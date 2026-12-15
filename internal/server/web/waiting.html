@@ -1,41 +1,175 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-Hant">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <noscript><meta http-equiv="refresh" content="30"></noscript>
-<title>{{.Title}}</title>
+<title>{{.Title}} · 排隊等候室 Waiting Room</title>
 <style>
-  :root { color-scheme: light dark; --fg:#1a1a1a; --muted:#666; --bg:#f6f6f4; --card:#fff; --accent:#2f6fde; }
-  @media (prefers-color-scheme: dark) { :root { --fg:#eee; --muted:#aaa; --bg:#151515; --card:#202020; --accent:#6d9bf0; } }
+  :root {
+    color-scheme: light;
+    --bg: #f3f4f6;
+    --card: #ffffff;
+    --surface: #f7f8fa;
+    --border: #e5e7eb;
+    --fg: #2c3138;
+    --sub: #525965;
+    --muted: #7c8491;
+    --accent: #4b5563;
+    --bar-track: #e5e7eb;
+  }
   * { box-sizing: border-box; }
-  body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--fg);
-         font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-  main { background:var(--card); max-width:28rem; width:calc(100% - 2rem); padding:2rem; border-radius:12px;
-         box-shadow:0 1px 3px rgba(0,0,0,.08); text-align:center; }
-  h1 { font-size:1.4rem; margin:0 0 .5rem; }
-  p { color:var(--muted); margin:.5rem 0 1.5rem; }
-  .pos { font-size:3rem; font-weight:700; font-variant-numeric:tabular-nums; color:var(--accent); line-height:1.1; }
-  .label { font-size:.85rem; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
-  .row { display:flex; justify-content:center; gap:2.5rem; margin-bottom:1.5rem; }
-  .eta { font-size:1.4rem; font-weight:600; font-variant-numeric:tabular-nums; line-height:3.3rem; }
-  .bar { height:4px; background:color-mix(in srgb, var(--accent) 20%, transparent); border-radius:2px; overflow:hidden; }
-  .bar i { display:block; height:100%; width:30%; background:var(--accent); animation:slide 1.6s ease-in-out infinite; }
-  @keyframes slide { 0% { transform:translateX(-100%); } 100% { transform:translateX(340%); } }
-  small { display:block; margin-top:1rem; color:var(--muted); }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    padding: 1.5rem 1rem;
+    background: var(--bg);
+    color: var(--fg);
+    font: 15px/1.6 system-ui, -apple-system, "PingFang TC", "Noto Sans TC", "Segoe UI", Roboto, sans-serif;
+  }
+  main {
+    background: var(--card);
+    border: 1px solid var(--border);
+    max-width: 32rem;
+    width: 100%;
+    padding: 2.25rem 2rem;
+    border-radius: 14px;
+    box-shadow: 0 8px 30px rgba(0, 0, 0, .04);
+    text-align: center;
+  }
+  .badge {
+    display: inline-block;
+    padding: .25rem .75rem;
+    margin-bottom: 1rem;
+    font-size: .78rem;
+    font-weight: 600;
+    letter-spacing: .04em;
+    color: var(--sub);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+  }
+  h1 {
+    font-size: 1.45rem;
+    font-weight: 700;
+    letter-spacing: -.01em;
+    margin: 0 0 .85rem;
+    color: var(--fg);
+  }
+  .desc {
+    margin: 0 0 1.75rem;
+    color: var(--sub);
+  }
+  .desc .zh { display: block; font-size: .95rem; margin-bottom: .3rem; }
+  .desc .en { display: block; font-size: .88rem; color: var(--muted); }
+  .row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: .85rem;
+    margin-bottom: 1.5rem;
+  }
+  .stat {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 1rem .75rem;
+  }
+  .pos {
+    font-size: 2.5rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--accent);
+    line-height: 1.15;
+    min-height: 2.9rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .eta {
+    font-size: 1.35rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--accent);
+    line-height: 1.15;
+    min-height: 2.9rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .label {
+    margin-top: .35rem;
+    font-size: .82rem;
+    color: var(--sub);
+    line-height: 1.35;
+  }
+  .label span {
+    display: block;
+    font-size: .72rem;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: .05em;
+  }
+  .bar {
+    height: 4px;
+    background: var(--bar-track);
+    border-radius: 2px;
+    overflow: hidden;
+  }
+  .bar i {
+    display: block;
+    height: 100%;
+    width: 30%;
+    background: var(--accent);
+    animation: slide 1.8s ease-in-out infinite;
+  }
+  @keyframes slide {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(340%); }
+  }
+  .note {
+    margin-top: 1.15rem;
+    font-size: .82rem;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+  .note span { display: block; }
+  @media (max-width: 420px) {
+    main { padding: 1.75rem 1.25rem; }
+    .row { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
 <main>
+  <div class="badge">排隊等候中 · Waiting Room</div>
   <h1>{{.Title}}</h1>
-  <p>{{.Message}}</p>
+  <p class="desc">
+    <span class="zh">目前訪客眾多，請保持此頁面開啟，輪到您時將自動進入。</span>
+    <span class="en">{{.Message}}</span>
+  </p>
   <div class="row">
-    <div><div class="pos" id="pos">{{if .Position}}{{.Position}}{{else}}…{{end}}</div><div class="label">Your place</div></div>
-    <div><div class="eta" id="eta">{{.ETA}}</div><div class="label">Estimated wait</div></div>
+    <div class="stat">
+      <div class="pos" id="pos">{{if .Position}}{{.Position}}{{else}}…{{end}}</div>
+      <div class="label">目前順位<span>Your Place</span></div>
+    </div>
+    <div class="stat">
+      <div class="eta" id="eta">{{.ETA}}</div>
+      <div class="label">預估等待時間<span>Estimated Wait</span></div>
+    </div>
   </div>
   <div class="bar"><i></i></div>
-  <small id="note">{{if .Paused}}Entry is paused for a moment. You keep your place.{{else}}Don't refresh: this page updates on its own.{{end}}</small>
+  <div class="note" id="note">
+    {{if .Paused}}
+      <span>目前暫停開放進場，您的排隊順位仍會保留。</span>
+      <span>Entry is paused for a moment. You keep your place.</span>
+    {{else}}
+      <span>請勿重新整理頁面，系統將自動更新狀態。</span>
+      <span>Don't refresh: this page updates on its own.</span>
+    {{end}}
+  </div>
 </main>
 <script>
 (function () {
@@ -46,6 +180,9 @@
     var m = Math.round(s / 60);
     return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min';
   }
+  function setNote(zh, en) {
+    note.innerHTML = '<span>' + zh + '</span><span>' + en + '</span>';
+  }
   function next() { setTimeout(tick, 4000 + Math.random() * 2000); }
   function tick() {
     fetch('/__wr/status', { credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'application/json' } })
@@ -54,8 +191,13 @@
         if (d.admitted) { location.reload(); return; }
         if (d.position) pos.textContent = d.position;
         eta.textContent = fmt(d.eta_seconds);
-        note.textContent = d.paused ? 'Entry is paused for a moment. You keep your place.'
-                         : d.error ? 'Connection hiccup, retrying…' : "Don't refresh: this page updates on its own.";
+        if (d.paused) {
+          setNote('目前暫停開放進場，您的排隊順位仍會保留。', 'Entry is paused for a moment. You keep your place.');
+        } else if (d.error) {
+          setNote('連線暫時不穩定，正在重新嘗試…', 'Connection hiccup, retrying…');
+        } else {
+          setNote('請勿重新整理頁面，系統將自動更新狀態。', "Don't refresh: this page updates on its own.");
+        }
         next();
       })
       .catch(next);
