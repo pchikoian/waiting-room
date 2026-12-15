@@ -4,7 +4,7 @@ export GID := $(shell id -g)
 DEV := docker compose run --rm dev
 
 .DEFAULT_GOAL := help
-.PHONY: help up down restart logs ps simulate test race cover lint fmt tidy shell image verify-image
+.PHONY: help up down restart logs ps simulate test race cover lint fmt tidy shell image verify-image loadtest-up loadtest loadtest-down
 
 help: ## show this help
 	@echo "Usage: make <target>"
@@ -41,3 +41,13 @@ image: ## build production image waiting-room:dev
 	docker build -t waiting-room:dev .
 verify-image: ## smoke-test WR_IMAGE (default ghcr.io/pchikoian/waiting-room:latest) with redis + nginx + fake upstreams
 	./scripts/verify-image.sh
+
+# Load test: built image x2 + redis + nginx + fake upstreams, deploy/loadtest/sites.yaml.
+LT := WR_IMAGE=$(or $(WR_IMAGE),waiting-room:dev) WR_SITES=./deploy/loadtest/sites.yaml docker compose -p wr-load -f docker-compose.image.yml
+loadtest-up: ## start the load-test stack (WR_IMAGE, default waiting-room:dev) on :8080
+	$(LT) down -v --remove-orphans
+	$(LT) up -d
+loadtest: ## run the k6 crowd test (VUS=200 HOLD=4m) against the load-test stack
+	k6 run scripts/loadtest.js
+loadtest-down: ## stop the load-test stack
+	$(LT) down -v --remove-orphans

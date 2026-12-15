@@ -1,0 +1,26 @@
+# Load-test sites: same hosts as deploy/dev/sites.yaml (so nginx dev.conf and
+# the browser URLs stay the same), but limits big and TTLs short enough that a
+# k6 crowd keeps the queue moving. Used by `make loadtest-up`.
+sites:
+  - id: site-a
+    hosts: [site-a.localhost]
+    upstream: http://upstream-a:80
+    max_active: 20
+    admit_rate_per_min: 60
+    admit_burst: 10
+    session_idle_ttl: 20s
+    session_max_ttl: 3m
+    queue_abandon_ttl: 20s
+    waiting_page:
+      title: "Site A (load test)"
+  - id: site-b
+    hosts: [site-b.localhost]
+    upstream: http://upstream-b:80
+    max_active: 1000
+    admit_rate_per_min: 60000
+    admit_burst: 1000
+    session_idle_ttl: 1m
+    session_max_ttl: 10m
+    queue_abandon_ttl: 30s
+    waiting_page:
+      title: "Site B (load test)"

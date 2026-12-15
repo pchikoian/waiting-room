@@ -7,7 +7,7 @@ x-wr: &wr
   image: ${WR_IMAGE:-ghcr.io/pchikoian/waiting-room:latest}
   depends_on: [redis, upstream-a, upstream-b]
   volumes:
-    - ./deploy/dev/sites.yaml:/etc/waiting-room/sites.yaml:ro
+    - ${WR_SITES:-./deploy/dev/sites.yaml}:/etc/waiting-room/sites.yaml:ro
   environment:
     LISTEN_ADDR: ":8080"
     METRICS_ADDR: ":9090"
