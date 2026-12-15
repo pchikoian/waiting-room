@@ -1,0 +1,255 @@
+# Waiting Room — read this first
+
+A virtual waiting room ("traffic guardian") that sits between nginx and the
+ticket system(s). One deployment serves **multiple sites**, each with its own
+upstream, limits and queue. It protects each site from traffic spikes (for example,
+sale openings) by letting a limited number of users in and queueing the rest
+fairly (FIFO).
+
+**Status:** v1 implemented and tested (unit + miniredis + end-to-end through nginx in the dev stack). Next ideas: see "Known limits".
+
+## Agreed decisions (2026-12-15)
+
+| Topic | Decision |
+|---|---|
+| Language | Go 1.27, run **only inside the `golang:1.27` container** through docker compose (see Development). Don't use the host's Go. |
+| nginx integration | **Proxy in front**: nginx → waiting-room → ticket system. The waiting room reverse-proxies admitted users to the ticket system's upstream (the address nginx used in `proxy_pass` before). |
+| Admission model | **Both**: at most `MAX_ACTIVE` users inside at once, and admit at most `ADMIT_RATE_PER_MIN` (token bucket with `ADMIT_BURST`). |
+| Deployment | **Several instances + Redis**: all shared state lives in Redis, so instances are stateless and the queue survives restarts. |
+| Activation | **Auto when full**: users pass straight through while there's spare capacity and the queue is empty. A queue only forms when limits are reached. |
+| Multi-site | **Required**. One deployment serves many sites, picked by `Host` header. Each site is fully isolated: own upstream, limits, queue, cookies and Redis keys. |
+| Metrics | **Prometheus**, labelled by `site`, served on a separate port that is not exposed through nginx. |
+
+## Sites
+
+- Sites are defined in a config file (`CONFIG_FILE`, YAML), not env vars:
+
+  ```yaml
+  sites:
+    - id: tickets-a              # [a-z0-9-], used in Redis keys, cookies, metrics labels
+      hosts: [tickets-a.example.com]
+      upstream: http://10.0.0.10:8080
+      max_active: 2000
+      admit_rate_per_min: 600
+      admit_burst: 50
+      session_idle_ttl: 10m
+      session_max_ttl: 60m
+      queue_abandon_ttl: 60s
+      waiting_page:              # optional per-site branding
+        title: "Tickets A"
+  ```
+
+- The site is chosen by matching the request `Host` (port stripped,
+  case-insensitive). Unknown host → `404`. Never fall back to another site.
+- A host belongs to exactly one site. Config validation rejects duplicates.
+- Runtime overrides (limits, pause) are stored per site in Redis, so all
+  instances share them. Changing the file needs a restart (or `SIGHUP` reload, later).
+
+## Request flow
+
+1. Request arrives with a valid, signed `wr_session` cookie and the session is
+   active in Redis → refresh its expiry and proxy to the ticket system.
+2. No valid session:
+   - Queue empty, a slot free and a rate token available → admit now (set
+     `wr_session`, proxy).
+   - Otherwise, for an HTML navigation (GET/HEAD accepting `text/html`) → give
+     a signed `wr_ticket` cookie, add to the queue, and serve the waiting page
+     (`200`, `Cache-Control: no-store`).
+   - Otherwise (API/non-GET, no cookie) → `503` JSON + `Retry-After`, **not**
+     queued, so bots and API calls can't flood the queue.
+3. Waiting page polls `GET /__wr/status` every ~5 s → `{position, eta_seconds, admitted}`.
+   When admitted, the response sets `wr_session` and the page reloads the
+   original URL.
+
+The path prefix `/__wr/` is reserved for the waiting room and never proxied.
+
+## Session rules
+
+- Active session expires after `SESSION_IDLE_TTL` without requests, and always
+  after `SESSION_MAX_TTL` from admission, whichever comes first. Expiry frees a slot.
+- Queue tickets not polled for `QUEUE_ABANDON_TTL` are dropped (user left).
+- Cookies are HMAC-signed with `COOKIE_SECRET` (shared by all instances).
+  `wr_session` carries its max-expiry time so it can be checked without Redis.
+- Cookie names are per site (`wr_session_<site>`, `wr_ticket_<site>`), and the
+  site id is part of the signed payload, so a cookie from one site is rejected
+  on another even when sites share a parent domain.
+- `wr_ticket` carries its enqueue time (used for the wait-time metric).
+
+## Redis layout
+
+Every key is namespaced by site with a hash tag, `wr:{<site>}:...`, so one
+site's keys stay together if Redis Cluster is used later.
+
+- `wr:{site}:active`: ZSET, member = session id, score = expiry time (unix ms)
+- `wr:{site}:queue`: ZSET, member = ticket id, score = sequence from `INCR wr:{site}:seq` (FIFO)
+- `wr:{site}:queue:seen`: ZSET, ticket id → last poll time (for abandoning)
+- `wr:{site}:rate`: HASH token bucket `{tokens, ts}`
+- `wr:{site}:config`: HASH runtime overrides `{max_active, admit_rate_per_min, admit_burst, paused}`
+
+All admit/enqueue/touch/cleanup logic runs in **Lua scripts** so it stays
+atomic across instances. A script only touches one site's keys. Scripts return
+how many sessions or tickets they expired, so those counts can feed metrics.
+
+## Redis failure mode
+
+Users with a validly signed, unexpired `wr_session` cookie keep passing (checked
+locally). New users get the waiting page / `503`. Never let unlimited new
+traffic through to the ticket system when Redis is down.
+
+## Endpoints
+
+Public listener (`LISTEN_ADDR`, behind nginx):
+
+- `GET /__wr/status`: queue position / admission (waiting page polling).
+  Any other `/__wr/*` path → 404.
+- `/healthz`, `/readyz` only for unknown hosts (LB checks by IP). On a site's
+  host they are proxied like any path.
+
+Internal listener (`METRICS_ADDR`, e.g. `:9090`; never expose through nginx).
+The admin API lives **only** here, not on the public listener:
+
+- `GET /__wr/admin/sites`, `GET /__wr/admin/sites/{site}/stats`,
+  `GET|PUT /__wr/admin/sites/{site}/config`: protected by `ADMIN_TOKEN` bearer
+  header. Lets you change one site's limits or pause it at runtime for all instances.
+  PUT merges fields (`max_active`, `admit_rate_per_min`, `admit_burst`,
+  `paused`); DELETE clears all overrides. Disabled if `ADMIN_TOKEN` is empty.
+  Other instances pick changes up within ~2 s (refresh loop).
+- `GET /healthz` (process up), `GET /readyz` (Redis reachable)
+- `GET /metrics`
+
+## Prometheus metrics
+
+Library: `github.com/prometheus/client_golang`. Prefix `waiting_room_`. Labels are
+kept low-cardinality: `site`, plus a small fixed set (`via`, `code` class,
+`op`). Never label by path, user, session or ticket.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `waiting_room_active_sessions` | gauge | site | Users currently inside (read from Redis at scrape time) |
+| `waiting_room_queue_length` | gauge | site | Users waiting (read from Redis at scrape time) |
+| `waiting_room_max_active` / `waiting_room_admit_rate_per_min` | gauge | site | Effective limits (file + runtime overrides) |
+| `waiting_room_paused` | gauge | site | 1 if admission is paused |
+| `waiting_room_admitted_total` | counter | site, via=`direct`\|`queue` | Admissions |
+| `waiting_room_enqueued_total` | counter | site | Users who had to queue |
+| `waiting_room_abandoned_total` | counter | site | Queue tickets dropped for not polling |
+| `waiting_room_sessions_expired_total` | counter | site | Active sessions expired (slot freed) |
+| `waiting_room_wait_seconds` | histogram | site | Time from enqueue to admission |
+| `waiting_room_proxy_requests_total` | counter | site, code=`2xx`..`5xx` | Requests proxied to upstream |
+| `waiting_room_proxy_duration_seconds` | histogram | site | Upstream response time |
+| `waiting_room_upstream_errors_total` | counter | site | Upstream unreachable/timeouts (proxy error handler) |
+| `waiting_room_rejected_total` | counter | site, reason=`queued`\|`redis_down`\|`paused`\|`unknown_host` | Requests served the waiting page / 503 / 404 instead of proxied |
+| `waiting_room_redis_errors_total` | counter | op | Failed Redis calls |
+| `waiting_room_redis_duration_seconds` | histogram | op | Redis/Lua call latency |
+| plus Go runtime and process collectors | | | |
+
+Notes:
+- Gauges read from Redis report the same value on every instance. Use
+  `max by (site)` in queries and dashboards, not `sum`. Counters are per
+  instance, so use `sum by (site)`.
+- Cache the scrape-time Redis reads for a few seconds so frequent scrapes don't
+  load Redis.
+- Unknown-host requests are counted with `site="unknown"`, never with the raw host.
+
+## Configuration (env vars)
+
+Process-wide settings (secrets stay in env, never in the sites file):
+`LISTEN_ADDR`, `METRICS_ADDR`, `CONFIG_FILE`, `REDIS_ADDR`, `REDIS_PASSWORD`,
+`COOKIE_SECRET`, `ADMIN_TOKEN`, `TRUSTED_PROXIES`
+
+Per-site settings (upstream, limits, TTLs, branding) live in `CONFIG_FILE`.
+
+## Layout
+
+```
+cmd/waiting-room/main.go      entrypoint, config, graceful shutdown
+internal/config/              env + sites YAML parsing and validation
+internal/store/               Redis store + Lua scripts
+internal/token/               signed cookie encode/verify
+internal/site/                site registry: Host → site, per-site proxy + limits
+internal/metrics/             Prometheus collectors (scrape-time Redis gauges + counters)
+internal/server/              HTTP handlers, middleware, reverse proxy
+internal/server/web/          embedded waiting page (HTML/JS)
+deploy/dev/sites.yaml         dev site config (2 sites)
+deploy/nginx/                 nginx configs (dev.conf; production example later)
+deploy/nginx/production.example.conf  production nginx example (TLS, headers)
+deploy/prometheus/            scrape config + alerts.yml (loaded in dev Prometheus)
+Dockerfile                    production image (static binary on distroless, ~23 MB)
+docker-compose.yml            dev stack: go toolbox + 2× waiting-room + redis + nginx + 2 fake upstreams + prometheus
+Makefile                      wrappers that run go commands in the container
+```
+
+Libraries: `github.com/redis/go-redis/v9`, `github.com/prometheus/client_golang`,
+`gopkg.in/yaml.v3`, and `github.com/alicebob/miniredis/v2` for tests. Use the standard library for everything else (`net/http`,
+`httputil.ReverseProxy`, `log/slog`).
+
+## nginx notes
+
+- nginx `proxy_pass` points at a waiting-room upstream (all instances), not the
+  ticket system. Every site's `server` block can use the same upstream. The
+  waiting room routes by `Host`, so nginx must pass the original `Host`
+  (`proxy_set_header Host $host;`).
+- Pass `Host`, `X-Forwarded-For`, `X-Forwarded-Proto`, and the WebSocket upgrade
+  headers. The waiting room forwards them to the ticket system.
+- Load balancing doesn't need sticky sessions (state is in Redis).
+
+## Implementation notes
+
+- Lua scripts use Redis `TIME`, so all instances share one clock.
+- Direct entry requires an **empty** queue (FIFO fairness). From the queue,
+  only the first `free slots` people in line can be admitted, one rate token each.
+- Cleanup (expired sessions, abandoned tickets) runs inside every Enter/Poll
+  script, bounded to 500 tickets per call.
+- Upstream never sees `wr_*` cookies. `X-Forwarded-*` from `TRUSTED_PROXIES`
+  are kept, otherwise replaced. `preserve_host` (default true) sends the
+  original Host upstream.
+- Tests: miniredis's `FastForward` does **not** move Lua `TIME`. Use
+  `SetTime` (see the `clock` helper in `internal/store/store_test.go`).
+
+## Known limits / out of scope (for now)
+
+- No `SIGHUP` reload of the sites file yet (restart needed).
+- ETA is estimated from the admission rate only (none when the rate is 0).
+
+- One person can hold several queue places with several browsers or devices.
+  No bot protection yet.
+
+## Development (docker compose)
+
+All Go commands run in the `golang:1.27` image. Don't use the host Go
+(it's an old 1.22 via goenv). Source is bind-mounted at `/src`, and the Go
+module and build caches live in `./.cache` (git-ignored). Containers run as your
+UID/GID, so created files stay owned by you.
+
+| Task | Command |
+|---|---|
+| Run any go command | `docker compose run --rm dev go <args>` |
+| Tests / race / vet / fmt / tidy | `make test`, `make race`, `make lint`, `make fmt`, `make tidy` |
+| Shell in the Go container | `make shell` |
+| List all targets | `make` (default goal is `help`) |
+| Start full stack | `make up` (`docker compose up -d`) |
+| Follow service logs | `make logs` |
+| Restart instances after code changes | `make restart` |
+| Build production image | `make image` |
+| Stop | `make down` |
+
+Stack (`docker-compose.yml`):
+
+- `dev`: Go toolbox (profile `tools`, only for `run`)
+- `wr1`, `wr2`: two waiting-room instances (`go run ./cmd/waiting-room`), to
+  exercise the multi-instance logic. Restart them after code changes:
+  `docker compose restart wr1 wr2`.
+- `redis`: `redis:8-alpine`, published on host `:6379`
+- `upstream-a`, `upstream-b`: `traefik/whoami` fake ticket systems
+- `nginx`: `http://site-a.localhost:8080`, `http://site-b.localhost:8080`
+  (`deploy/nginx/dev.conf`)
+- `prometheus`: `http://localhost:9091`, scrapes `wr1:9090` and `wr2:9090`
+
+Dev files: `deploy/dev/sites.yaml` (site-a has `max_active: 2`, so the queue
+is easy to trigger), `deploy/nginx/dev.conf`, `deploy/prometheus/prometheus.yml`.
+Dev secrets are set in `docker-compose.yml` and are for local use only.
+
+## Working conventions
+
+- Go skills from `samber/cc-skills-golang` are installed in `~/.claude/skills`.
+  Use them (`golang-how-to` picks the relevant ones).
+- Keep this file up to date when a design decision changes.

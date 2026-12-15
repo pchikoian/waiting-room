@@ -1,0 +1,299 @@
+package server
+
+import (
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+
+	"waitingroom/internal/config"
+	"waitingroom/internal/metrics"
+	"waitingroom/internal/site"
+	"waitingroom/internal/store"
+	"waitingroom/internal/token"
+)
+
+type env struct {
+	srv      *Server
+	public   *httptest.Server
+	internal *httptest.Server
+	mr       *miniredis.Miniredis
+	upstream chan *http.Request
+}
+
+func setup(t *testing.T) *env {
+	t.Helper()
+	got := make(chan *http.Request, 100)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- r.Clone(r.Context())
+		_, _ = io.WriteString(w, "upstream:"+r.Host)
+	}))
+	t.Cleanup(up.Close)
+
+	sites, err := config.ParseSites([]byte(`
+sites:
+  - id: site-a
+    hosts: [a.test]
+    upstream: ` + up.URL + `
+    max_active: 1
+  - id: site-b
+    hosts: [b.test]
+    upstream: ` + up.URL + `
+    max_active: 1
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mr := miniredis.RunT(t)
+	mr.SetTime(time.Now())
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	m := metrics.New()
+	st := store.New(rdb, m)
+	s := New(Options{
+		Registry: site.NewRegistry(sites), Store: st, Signer: token.NewSigner(strings.Repeat("k", 32)),
+		Metrics: m, Log: slog.New(slog.DiscardHandler), AdminToken: "secret",
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
+	})
+	m.RegisterSiteGauges(s.Snapshot, 0)
+	pub := httptest.NewServer(s.Public())
+	in := httptest.NewServer(s.Internal())
+	t.Cleanup(pub.Close)
+	t.Cleanup(in.Close)
+	return &env{srv: s, public: pub, internal: in, mr: mr, upstream: got}
+}
+
+// browser is a client with its own cookie jar that sends a fixed Host.
+type browser struct {
+	t    *testing.T
+	c    *http.Client
+	base string
+	host string
+}
+
+func (e *env) browser(t *testing.T, host string) *browser {
+	jar, _ := cookiejar.New(nil)
+	return &browser{t: t, c: &http.Client{Jar: jar}, base: e.public.URL, host: host}
+}
+
+func (b *browser) get(path, accept string) (*http.Response, string) {
+	b.t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, b.base+path, nil)
+	req.Host = b.host
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	// cookiejar keys on URL host, so map cookies manually by the fake Host.
+	u, _ := url.Parse("http://" + b.host + path)
+	for _, c := range b.c.Jar.Cookies(u) {
+		req.AddCookie(c)
+	}
+	jar := b.c.Jar
+	b.c.Jar = nil
+	resp, err := b.c.Do(req)
+	b.c.Jar = jar
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	jar.SetCookies(u, resp.Cookies())
+	return resp, string(body)
+}
+
+const html = "text/html"
+
+func TestAdmitThenQueueThenAdmit(t *testing.T) {
+	e := setup(t)
+	alice, bob := e.browser(t, "a.test"), e.browser(t, "a.test")
+
+	resp, body := alice.get("/", html)
+	if resp.StatusCode != 200 || body != "upstream:a.test" {
+		t.Fatalf("alice: %d %q", resp.StatusCode, body)
+	}
+	up := <-e.upstream
+	if strings.Contains(up.Header.Get("Cookie"), "wr_") {
+		t.Errorf("wr_ cookies leaked upstream: %q", up.Header.Get("Cookie"))
+	}
+
+	// Alice keeps access on later requests.
+	if _, body := alice.get("/page", html); body != "upstream:a.test" {
+		t.Fatalf("alice second request: %q", body)
+	}
+	<-e.upstream
+
+	// Site is full: Bob gets the waiting page at position 1.
+	resp, body = bob.get("/", html)
+	if resp.StatusCode != 200 || !strings.Contains(body, "/__wr/status") {
+		t.Fatalf("bob should see waiting page, got %d %q", resp.StatusCode, body[:min(80, len(body))])
+	}
+	var st struct {
+		Admitted bool  `json:"admitted"`
+		Position int64 `json:"position"`
+	}
+	_, body = bob.get("/__wr/status", "application/json")
+	if err := json.Unmarshal([]byte(body), &st); err != nil || st.Admitted || st.Position != 1 {
+		t.Fatalf("bob status: %s", body)
+	}
+
+	// Alice idles out (default idle TTL 10m); Bob's next poll admits him.
+	e.mr.SetTime(time.Now().Add(11 * time.Minute)) // Lua TIME follows SetTime
+	_, body = bob.get("/__wr/status", "application/json")
+	if err := json.Unmarshal([]byte(body), &st); err != nil || !st.Admitted {
+		t.Fatalf("bob status after slot freed: %s", body)
+	}
+	if _, body := bob.get("/", html); body != "upstream:a.test" {
+		t.Fatalf("bob after admission: %q", body)
+	}
+	<-e.upstream
+}
+
+func TestAPIRequestsDontEnqueue(t *testing.T) {
+	e := setup(t)
+	e.browser(t, "a.test").get("/", html) // fill the site
+	<-e.upstream
+	api := e.browser(t, "a.test")
+	resp, body := api.get("/api/x", "application/json")
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("api: %d %s", resp.StatusCode, body)
+	}
+	if _, q, _ := e.srv.Store.Stats(t.Context(), "site-a"); q != 0 {
+		t.Fatalf("API call joined the queue: %d", q)
+	}
+}
+
+func TestSitesIsolatedAndCookiesNotPortable(t *testing.T) {
+	e := setup(t)
+	alice := e.browser(t, "a.test")
+	alice.get("/", html)
+	<-e.upstream
+
+	// site-b has its own capacity.
+	if _, body := e.browser(t, "b.test").get("/", html); body != "upstream:b.test" {
+		t.Fatalf("site-b blocked by site-a: %q", body)
+	}
+	<-e.upstream
+
+	// Alice's site-a session cookie, renamed for site-b, must be rejected.
+	u, _ := url.Parse("http://a.test/")
+	var sess string
+	for _, c := range alice.c.Jar.Cookies(u) {
+		if c.Name == "wr_session_site-a" {
+			sess = c.Value
+		}
+	}
+	req, _ := http.NewRequest(http.MethodGet, e.public.URL+"/", nil)
+	req.Host = "b.test"
+	req.Header.Set("Accept", html)
+	req.AddCookie(&http.Cookie{Name: "wr_session_site-b", Value: sess})
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if strings.HasPrefix(string(body), "upstream:") {
+		t.Fatal("site-a cookie accepted on site-b")
+	}
+}
+
+func TestUnknownHostAndReservedPaths(t *testing.T) {
+	e := setup(t)
+	if resp, _ := e.browser(t, "evil.test").get("/", html); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown host: %d", resp.StatusCode)
+	}
+	if resp, _ := e.browser(t, "evil.test").get("/healthz", ""); resp.StatusCode != 200 {
+		t.Fatalf("healthz: %d", resp.StatusCode)
+	}
+	if resp, _ := e.browser(t, "a.test").get("/__wr/admin/sites", ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("admin reachable on public listener: %d", resp.StatusCode)
+	}
+}
+
+func TestRedisDownKeepsSessionsBlocksNewcomers(t *testing.T) {
+	e := setup(t)
+	alice := e.browser(t, "a.test")
+	alice.get("/", html)
+	<-e.upstream
+	e.mr.Close()
+
+	if _, body := alice.get("/", html); body != "upstream:a.test" {
+		t.Fatalf("admitted user blocked during Redis outage: %q", body)
+	}
+	<-e.upstream
+	if resp, _ := e.browser(t, "a.test").get("/", html); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("newcomer during outage: %d", resp.StatusCode)
+	}
+}
+
+func TestAdminAndMetrics(t *testing.T) {
+	e := setup(t)
+	do := func(method, path, body, tok string) (int, string) {
+		req, _ := http.NewRequest(method, e.internal.URL+path, strings.NewReader(body))
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	if code, _ := do("GET", "/__wr/admin/sites", "", "wrong"); code != 401 {
+		t.Fatalf("bad token: %d", code)
+	}
+	if code, body := do("PUT", "/__wr/admin/sites/site-a/config", `{"max_active":3,"paused":true}`, "secret"); code != 200 ||
+		!strings.Contains(body, `"max_active":3`) {
+		t.Fatalf("put: %d %s", code, body)
+	}
+	if code, _ := do("PUT", "/__wr/admin/sites/site-a/config", `{"max_active":0}`, "secret"); code != 400 {
+		t.Fatalf("invalid put: %d", code)
+	}
+	if code, _ := do("GET", "/__wr/admin/sites/nope/stats", "", "secret"); code != 404 {
+		t.Fatalf("unknown site: %d", code)
+	}
+
+	// Paused: a newcomer is held even though there is capacity.
+	resp, body := e.browser(t, "a.test").get("/", html)
+	if resp.StatusCode != 200 || !strings.Contains(body, "paused") {
+		t.Fatalf("paused site let user in: %q", body[:min(100, len(body))])
+	}
+	if code, _ := do("DELETE", "/__wr/admin/sites/site-a/config", "", "secret"); code != 200 {
+		t.Fatalf("delete: %d", code)
+	}
+
+	_, body = do("GET", "/metrics", "", "")
+	for _, want := range []string{
+		`waiting_room_rejected_total{reason="paused",site="site-a"} 1`,
+		`waiting_room_enqueued_total{site="site-a"} 1`,
+		`waiting_room_queue_length{site="site-a"} 1`,
+		`waiting_room_max_active{site="site-b"} 1`,
+		`waiting_room_redis_duration_seconds_bucket`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics missing %s", want)
+		}
+	}
+}
+
+func TestStripOwnCookies(t *testing.T) {
+	r, _ := http.NewRequest("GET", "/", nil)
+	r.Header.Add("Cookie", "a=1; wr_session_x=zzz; b=2")
+	r.Header.Add("Cookie", "wr_ticket_x=y")
+	stripOwnCookies(r)
+	if got := r.Header.Get("Cookie"); got != "a=1; b=2" {
+		t.Fatalf("cookie = %q", got)
+	}
+}

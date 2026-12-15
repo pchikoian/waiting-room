@@ -1,0 +1,35 @@
+groups:
+  - name: waiting-room
+    rules:
+      - alert: WaitingRoomQueueLong
+        expr: max by (site) (waiting_room_queue_length) > 1000
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.site }}: {{ $value }} users queued for 10m"
+      - alert: WaitingRoomRedisErrors
+        expr: sum(rate(waiting_room_redis_errors_total[5m])) > 0.5
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "Redis errors: new visitors are being turned away"
+      - alert: WaitingRoomUpstreamErrors
+        expr: sum by (site) (rate(waiting_room_upstream_errors_total[5m])) > 1
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.site }}: ticket system unreachable"
+      - alert: WaitingRoomUpstream5xx
+        expr: |
+          sum by (site) (rate(waiting_room_proxy_requests_total{code="5xx"}[5m]))
+            / sum by (site) (rate(waiting_room_proxy_requests_total[5m])) > 0.05
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.site }}: >5% 5xx from ticket system; consider lowering max_active"
+      - alert: WaitingRoomPaused
+        expr: max by (site) (waiting_room_paused) == 1
+        for: 30m
+        labels: {severity: info}
+        annotations:
+          summary: "{{ $labels.site }}: admission paused for 30m"

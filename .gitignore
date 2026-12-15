@@ -1,0 +1,36 @@
+# Go module + build caches used by the dev container
+.cache/
+
+# Build output
+/bin/
+/dist/
+/waiting-room
+*.exe
+*.test
+*.out
+
+# Test, coverage and profiling output
+coverage.*
+*.coverprofile
+*.prof
+*.pprof
+cpu.*
+mem.*
+trace.out
+
+# Local config and secrets (dev secrets live in docker-compose.yml)
+.env
+.env.*
+!.env.example
+*.local.yaml
+docker-compose.override.yml
+
+# Claude Code local settings
+.claude/settings.local.json
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store

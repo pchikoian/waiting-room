@@ -1,0 +1,24 @@
+# Dev sites with tiny limits so the queue is easy to trigger.
+sites:
+  - id: site-a
+    hosts: [site-a.localhost]
+    upstream: http://upstream-a:80
+    max_active: 2
+    admit_rate_per_min: 6
+    admit_burst: 2
+    session_idle_ttl: 2m
+    session_max_ttl: 10m
+    queue_abandon_ttl: 30s
+    waiting_page:
+      title: "Site A"
+  - id: site-b
+    hosts: [site-b.localhost]
+    upstream: http://upstream-b:80
+    max_active: 5
+    admit_rate_per_min: 30
+    admit_burst: 5
+    session_idle_ttl: 5m
+    session_max_ttl: 30m
+    queue_abandon_ttl: 60s
+    waiting_page:
+      title: "Site B"
