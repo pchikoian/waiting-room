@@ -1,0 +1,33 @@
+# Public gate service (target for Ingress). Never expose port 9090 here.
+apiVersion: v1
+kind: Service
+metadata:
+  name: waiting-room
+  labels:
+    app.kubernetes.io/name: waiting-room
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: waiting-room
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+---
+# Internal-only service for Prometheus scraping (/metrics) and read-only admin API.
+apiVersion: v1
+kind: Service
+metadata:
+  name: waiting-room-metrics
+  labels:
+    app.kubernetes.io/name: waiting-room
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: waiting-room
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+      protocol: TCP
