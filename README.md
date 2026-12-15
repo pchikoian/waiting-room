@@ -158,8 +158,12 @@ curl -s localhost:9082/metrics | grep '^waiting_room_'                          
 
 ## 4. Deploy to production
 
-1. **Build the image:** `make image` builds `waiting-room:dev` (about 23 MB).
-   Tag it and push it to your registry.
+1. **Get the image:** every push to `main` is tested and published by
+   [`.github/workflows/image.yml`](.github/workflows/image.yml) as
+   `ghcr.io/zx1986/waiting-room` (public, `linux/amd64`), tagged `latest`,
+   `main` and `sha-<commit>`. Deploy a `sha-*` tag so rollbacks are exact.
+   To build it yourself: `make image` builds `waiting-room:dev` (about 23 MB).
+   Smoke-test any image with `WR_IMAGE=<image> make verify-image`.
 2. **Run 2 or more instances** with a shared Redis and these environment variables:
 
    | Variable | Example | Notes |

@@ -4,7 +4,7 @@ export GID := $(shell id -g)
 DEV := docker compose run --rm dev
 
 .DEFAULT_GOAL := help
-.PHONY: help up down restart logs ps simulate test race cover lint fmt tidy shell image
+.PHONY: help up down restart logs ps simulate test race cover lint fmt tidy shell image verify-image
 
 help: ## show this help
 	@echo "Usage: make <target>"
@@ -39,3 +39,5 @@ shell: ## open a shell in the Go container
 	$(DEV) bash
 image: ## build production image waiting-room:dev
 	docker build -t waiting-room:dev .
+verify-image: ## smoke-test WR_IMAGE (default ghcr.io/zx1986/waiting-room:latest) with redis + nginx + fake upstreams
+	./scripts/verify-image.sh
