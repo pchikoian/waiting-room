@@ -206,7 +206,7 @@ Dockerfile                    production image (static binary on distroless, ~23
 docker-compose.yml            dev stack: go toolbox + 2× waiting-room + redis + nginx + 2 fake upstreams + prometheus
 docker-compose.image.yml      image test stack: built image ×2 + redis + nginx + 2 fake upstreams
 scripts/verify-image.sh       smoke test for a built image (local and CI)
-.github/workflows/image.yml   CI: test → build → smoke test → push ghcr.io/pchikoian/waiting-room (main only)
+.github/workflows/ghcr-publish.yml  CI: test → build → smoke test → push ghcr.io/pchikoian/waiting-room (main only)
 Makefile                      wrappers that run go commands in the container
 ```
 

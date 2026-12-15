@@ -159,7 +159,7 @@ curl -s localhost:9082/metrics | grep '^waiting_room_'                          
 ## 4. Deploy to production
 
 1. **Get the image:** every push to `main` is tested and published by
-   [`.github/workflows/image.yml`](.github/workflows/image.yml) as
+   [`.github/workflows/ghcr-publish.yml`](.github/workflows/ghcr-publish.yml) as
    `ghcr.io/pchikoian/waiting-room` (public, `linux/amd64`), tagged `latest`,
    `main` and `sha-<commit>`. Deploy a `sha-*` tag so rollbacks are exact.
    To build it yourself: `make image` builds `waiting-room:dev` (about 23 MB).

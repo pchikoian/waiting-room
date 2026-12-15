@@ -1,7 +1,7 @@
 # Test, build and publish the waiting-room image to GHCR.
 #   push to main (incl. merged PRs) -> test, build, smoke test, push
 #   pull request to main            -> test, build, smoke test (no push)
-name: image
+name: Build and Push Docker Image (GHCR)
 
 on:
   push:
