@@ -160,7 +160,7 @@ curl -s localhost:9082/metrics | grep '^waiting_room_'                          
 
 1. **Get the image:** every push to `main` is tested and published by
    [`.github/workflows/image.yml`](.github/workflows/image.yml) as
-   `ghcr.io/zx1986/waiting-room` (public, `linux/amd64`), tagged `latest`,
+   `ghcr.io/pchikoian/waiting-room` (public, `linux/amd64`), tagged `latest`,
    `main` and `sha-<commit>`. Deploy a `sha-*` tag so rollbacks are exact.
    To build it yourself: `make image` builds `waiting-room:dev` (about 23 MB).
    Smoke-test any image with `WR_IMAGE=<image> make verify-image`.

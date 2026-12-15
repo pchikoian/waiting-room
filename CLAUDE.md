@@ -206,7 +206,7 @@ Dockerfile                    production image (static binary on distroless, ~23
 docker-compose.yml            dev stack: go toolbox + 2× waiting-room + redis + nginx + 2 fake upstreams + prometheus
 docker-compose.image.yml      image test stack: built image ×2 + redis + nginx + 2 fake upstreams
 scripts/verify-image.sh       smoke test for a built image (local and CI)
-.github/workflows/image.yml   CI: test → build → smoke test → push ghcr.io/zx1986/waiting-room (main only)
+.github/workflows/image.yml   CI: test → build → smoke test → push ghcr.io/pchikoian/waiting-room (main only)
 Makefile                      wrappers that run go commands in the container
 ```
 
@@ -269,7 +269,7 @@ UID/GID, so created files stay owned by you.
 | Follow service logs | `make logs` |
 | Restart instances after code changes | `make restart` |
 | Build production image | `make image` |
-| Smoke-test an image (local build or GHCR) | `WR_IMAGE=waiting-room:dev make verify-image` (default `ghcr.io/zx1986/waiting-room:latest`; `make down` first, same ports) |
+| Smoke-test an image (local build or GHCR) | `WR_IMAGE=waiting-room:dev make verify-image` (default `ghcr.io/pchikoian/waiting-room:latest`; `make down` first, same ports) |
 | Watch users hit the limit live | `make simulate` (`USERS=8 SITE=site-b make simulate`) |
 | Stop | `make down` |
 

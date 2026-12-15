@@ -39,5 +39,5 @@ shell: ## open a shell in the Go container
 	$(DEV) bash
 image: ## build production image waiting-room:dev
 	docker build -t waiting-room:dev .
-verify-image: ## smoke-test WR_IMAGE (default ghcr.io/zx1986/waiting-room:latest) with redis + nginx + fake upstreams
+verify-image: ## smoke-test WR_IMAGE (default ghcr.io/pchikoian/waiting-room:latest) with redis + nginx + fake upstreams
 	./scripts/verify-image.sh

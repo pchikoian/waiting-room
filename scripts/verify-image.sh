@@ -2,11 +2,11 @@
 # Smoke-test a built image with docker-compose.image.yml: 2 instances + Redis +
 # nginx + fake upstreams. Fails if the image doesn't serve and queue correctly.
 #   WR_IMAGE=waiting-room:dev ./scripts/verify-image.sh       # local build (make image)
-#   WR_IMAGE=ghcr.io/zx1986/waiting-room:latest ./scripts/verify-image.sh
+#   WR_IMAGE=ghcr.io/pchikoian/waiting-room:latest ./scripts/verify-image.sh
 #   KEEP=1 ...  leaves the stack running afterwards
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export WR_IMAGE=${WR_IMAGE:-ghcr.io/zx1986/waiting-room:latest}
+export WR_IMAGE=${WR_IMAGE:-ghcr.io/pchikoian/waiting-room:latest}
 DC=(docker compose -p wr-image -f docker-compose.image.yml)
 
 fail() { echo "FAIL: $*"; "${DC[@]}" logs wr1 wr2 nginx | tail -50; exit 1; }

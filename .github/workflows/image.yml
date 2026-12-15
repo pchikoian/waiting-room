@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 env:
-  IMAGE: ghcr.io/${{ github.repository }} # ghcr.io/zx1986/waiting-room
+  IMAGE: ghcr.io/${{ github.repository }} # ghcr.io/pchikoian/waiting-room
 
 jobs:
   test:

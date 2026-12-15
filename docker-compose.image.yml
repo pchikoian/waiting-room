@@ -1,10 +1,10 @@
 # Test a built waiting-room image (not `go run`) behind nginx, with Redis and
 # two fake upstreams. Used by scripts/verify-image.sh, locally and in CI.
-#   WR_IMAGE=ghcr.io/zx1986/waiting-room:sha-abc1234 make verify-image
+#   WR_IMAGE=ghcr.io/pchikoian/waiting-room:sha-abc1234 make verify-image
 # Uses the same host ports as the dev stack, so run `make down` first.
 
 x-wr: &wr
-  image: ${WR_IMAGE:-ghcr.io/zx1986/waiting-room:latest}
+  image: ${WR_IMAGE:-ghcr.io/pchikoian/waiting-room:latest}
   depends_on: [redis, upstream-a, upstream-b]
   volumes:
     - ./deploy/dev/sites.yaml:/etc/waiting-room/sites.yaml:ro
