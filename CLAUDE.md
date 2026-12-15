@@ -166,7 +166,7 @@ kept low-cardinality: `site`, plus a small fixed set (`via`, `code` class,
 | `waiting_room_proxy_requests_total` | counter | site, code=`2xx`..`5xx` | Requests proxied to upstream |
 | `waiting_room_proxy_duration_seconds` | histogram | site | Upstream response time |
 | `waiting_room_upstream_errors_total` | counter | site | Upstream unreachable/timeouts (proxy error handler) |
-| `waiting_room_rejected_total` | counter | site, reason=`queued`\|`full`\|`redis_down`\|`paused`\|`unknown_host` | Requests served the waiting page / 503 / 404 instead of proxied |
+| `waiting_room_rejected_total` | counter | site, reason=`queued`\|`full`\|`paused`\|`unavailable`\|`unknown_host` | Requests served the waiting page / 503 / 404 instead of proxied |
 | `waiting_room_redis_errors_total` | counter | op | Failed Redis calls |
 | `waiting_room_redis_duration_seconds` | histogram | op | Redis/Lua call latency |
 | plus Go runtime and process collectors | | | |

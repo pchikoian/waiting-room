@@ -173,71 +173,92 @@ func ParseSites(b []byte) ([]Site, error) {
 	}
 	var errs []error
 	ids := map[string]bool{}
-	hosts := map[string]string{}
+	hostOwner := map[string]string{}
 	for i := range f.Sites {
 		s := &f.Sites[i]
 		applyDefaults(s)
-		where := fmt.Sprintf("sites[%d] (%s)", i, s.ID)
-		if !siteIDRe.MatchString(s.ID) {
-			errs = append(errs, fmt.Errorf("%s: id must match %s", where, siteIDRe))
+		bad := func(format string, args ...any) {
+			errs = append(errs, fmt.Errorf("sites[%d] (%s): %s", i, s.ID, fmt.Sprintf(format, args...)))
 		}
+		s.validate(bad)
+
+		// Checks across sites.
 		if ids[s.ID] {
-			errs = append(errs, fmt.Errorf("%s: duplicate id", where))
+			bad("duplicate id")
 		}
 		ids[s.ID] = true
-		if len(s.Hosts) == 0 {
-			errs = append(errs, fmt.Errorf("%s: at least one host is required", where))
-		}
-		for j, h := range s.Hosts {
-			h = NormalizeHost(h)
-			s.Hosts[j] = h
+		for _, h := range s.Hosts {
 			if h == "" {
-				errs = append(errs, fmt.Errorf("%s: empty host", where))
-				continue
+				continue // already reported
 			}
-			if other, ok := hosts[h]; ok {
-				errs = append(errs, fmt.Errorf("%s: host %q already used by site %q", where, h, other))
+			if other, ok := hostOwner[h]; ok {
+				bad("host %q already used by site %q", h, other)
 			}
-			hosts[h] = s.ID
-		}
-		u, err := url.Parse(s.Upstream)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			errs = append(errs, fmt.Errorf("%s: upstream must be an http(s) URL", where))
-		}
-		s.UpstreamURL = u
-		switch s.WaitingPage.Status {
-		case 200, 429, 503:
-		default:
-			errs = append(errs, fmt.Errorf("%s: waiting_page.status must be 429, 503 or 200", where))
-		}
-		if v := s.WaitingPage.RedirectURL; v != "" {
-			ru, err := url.Parse(v)
-			switch {
-			case err != nil || (ru.Scheme != "http" && ru.Scheme != "https") || ru.Host == "":
-				errs = append(errs, fmt.Errorf("%s: waiting_page.redirect_url must be an absolute http(s) URL", where))
-			case slices.Contains(s.Hosts, NormalizeHost(ru.Host)):
-				errs = append(errs, fmt.Errorf("%s: waiting_page.redirect_url must not be on the site's own host (redirect loop)", where))
-			default:
-				s.WaitingPage.Redirect = ru
-			}
-		}
-		if s.MaxActive <= 0 {
-			errs = append(errs, fmt.Errorf("%s: max_active must be > 0", where))
-		}
-		if s.AdmitRatePerMin < 0 {
-			errs = append(errs, fmt.Errorf("%s: admit_rate_per_min must be >= 0", where))
-		}
-		if s.AdmitBurst < 1 {
-			errs = append(errs, fmt.Errorf("%s: admit_burst must be >= 1", where))
-		}
-		if s.SessionIdleTTL <= 0 || s.SessionMaxTTL < s.SessionIdleTTL {
-			errs = append(errs, fmt.Errorf("%s: need 0 < session_idle_ttl <= session_max_ttl", where))
-		}
-		if time.Duration(s.QueueAbandonTTL) < MinAbandonTTL {
-			errs = append(errs, fmt.Errorf("%s: queue_abandon_ttl must be >= %s", where, MinAbandonTTL))
+			hostOwner[h] = s.ID
 		}
 	}
 	return f.Sites, errors.Join(errs...)
+}
+
+// validate normalizes hosts, parses URLs and reports every problem with s
+// through bad.
+func (s *Site) validate(bad func(format string, args ...any)) {
+	if !siteIDRe.MatchString(s.ID) {
+		bad("id must match %s", siteIDRe)
+	}
+	if len(s.Hosts) == 0 {
+		bad("at least one host is required")
+	}
+	for j, h := range s.Hosts {
+		s.Hosts[j] = NormalizeHost(h)
+		if s.Hosts[j] == "" {
+			bad("empty host")
+		}
+	}
+	var ok bool
+	if s.UpstreamURL, ok = parseHTTPURL(s.Upstream); !ok {
+		bad("upstream must be an http(s) URL")
+	}
+	if s.MaxActive <= 0 {
+		bad("max_active must be > 0")
+	}
+	if s.AdmitRatePerMin < 0 {
+		bad("admit_rate_per_min must be >= 0")
+	}
+	if s.AdmitBurst < 1 {
+		bad("admit_burst must be >= 1")
+	}
+	if s.SessionIdleTTL <= 0 || s.SessionMaxTTL < s.SessionIdleTTL {
+		bad("need 0 < session_idle_ttl <= session_max_ttl")
+	}
+	if time.Duration(s.QueueAbandonTTL) < MinAbandonTTL {
+		bad("queue_abandon_ttl must be >= %s", MinAbandonTTL)
+	}
+
+	wp := &s.WaitingPage
+	if wp.Status != 200 && wp.Status != 429 && wp.Status != 503 {
+		bad("waiting_page.status must be 429, 503 or 200")
+	}
+	if wp.RedirectURL != "" {
+		ru, ok := parseHTTPURL(wp.RedirectURL)
+		switch {
+		case !ok:
+			bad("waiting_page.redirect_url must be an absolute http(s) URL")
+		case slices.Contains(s.Hosts, NormalizeHost(ru.Host)):
+			bad("waiting_page.redirect_url must not be on the site's own host (redirect loop)")
+		default:
+			wp.Redirect = ru
+		}
+	}
+}
+
+// parseHTTPURL parses an absolute http(s) URL.
+func parseHTTPURL(v string) (*url.URL, bool) {
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, false
+	}
+	return u, true
 }
 
 func applyDefaults(s *Site) {

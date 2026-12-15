@@ -187,7 +187,7 @@ docker compose exec wr1 curl -s -H 'Authorization: Bearer dev-admin-token' local
 | `waiting_room_queue_length` | users waiting, per site |
 | `waiting_room_admitted_total{via="direct\|queue"}` | admissions |
 | `waiting_room_wait_seconds` | time from joining the queue to admission |
-| `waiting_room_rejected_total{reason}` | waiting page / turned away (`queued`, `full`, `paused`, `redis_down`, `unknown_host`) |
+| `waiting_room_rejected_total{reason}` | waiting page / turned away (`queued`, `full`, `paused`, `unavailable`, `unknown_host`) |
 | `waiting_room_proxy_requests_total{code}` | ticket system responses by status class |
 | `waiting_room_upstream_errors_total` | ticket system unreachable |
 | `waiting_room_redis_errors_total` | Redis failures |

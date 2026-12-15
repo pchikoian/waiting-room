@@ -25,7 +25,7 @@ type Metrics struct {
 	ProxyRequests   *prometheus.CounterVec   // site, code=2xx..5xx
 	ProxyDuration   *prometheus.HistogramVec // site
 	UpstreamErrors  *prometheus.CounterVec   // site
-	Rejected        *prometheus.CounterVec   // site, reason=queued|full|paused|redis_down|unknown_host
+	Rejected        *prometheus.CounterVec   // site, reason=queued|full|paused|unavailable|unknown_host
 	RedisErrors     *prometheus.CounterVec   // op
 	RedisDuration   *prometheus.HistogramVec // op
 }
@@ -91,7 +91,7 @@ func (m *Metrics) InitSite(site string) {
 	m.Abandoned.WithLabelValues(site)
 	m.SessionsExpired.WithLabelValues(site)
 	m.UpstreamErrors.WithLabelValues(site)
-	for _, r := range []string{"queued", "full", "paused", "redis_down"} {
+	for _, r := range []string{"queued", "full", "paused", "unavailable"} {
 		m.Rejected.WithLabelValues(site, r)
 	}
 }

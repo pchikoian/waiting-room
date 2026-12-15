@@ -118,31 +118,36 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte("ok\n"))
 }
 
-// outcome of deciding what to do with a visitor.
-type outcome struct {
-	admitted bool
-	position int64 // 0 = not queued
-	redisErr bool
+// Visitor states. The same names are used for the JSON "status", the custom
+// page's "reason" and the rejected_total metric's "reason".
+const (
+	stateAdmitted    = "admitted"
+	stateOpen        = "open" // not in line, but there's room (status endpoint only)
+	stateQueued      = "queued"
+	statePaused      = "paused"
+	stateFull        = "full"        // no room, and this request may not join the line
+	stateUnavailable = "unavailable" // Redis down
+)
+
+// verdict is what happens to a request.
+type verdict struct {
+	state    string
+	position int64  // place in line; 0 = not queued
+	eta      *int64 // estimated seconds until admission; nil = unknown
 }
 
-// gate decides whether a request reaches the upstream.
-func (s *Server) gate(w http.ResponseWriter, r *http.Request, st *site.Site) {
-	nv := enterOnly
-	if wantsHTML(r) {
-		nv = enterAndQueue
-	}
-	o := s.decide(w, r, st, nv)
-	switch {
-	case o.admitted:
-		s.proxy(w, r, st)
-	case o.redisErr:
-		s.reject(w, r, st, "redis_down", 0)
-	case st.Limits().Paused:
-		s.reject(w, r, st, "paused", o.position)
-	case o.position > 0:
-		s.reject(w, r, st, "queued", o.position)
-	default: // full, and this request was not allowed to join the queue
-		s.reject(w, r, st, "full", 0)
+func (v verdict) admitted() bool { return v.state == stateAdmitted }
+
+// code is the HTTP status for v. "Wait" states use the site's
+// waiting_page.status (default 429).
+func (v verdict) code(st *site.Site) int {
+	switch v.state {
+	case stateAdmitted, stateOpen:
+		return http.StatusOK
+	case stateUnavailable:
+		return http.StatusServiceUnavailable
+	default:
+		return st.Cfg.WaitingPage.Status
 	}
 }
 
@@ -153,13 +158,26 @@ type newVisitor int
 const (
 	enterAndQueue newVisitor = iota // HTML navigation: admit if there's room, else queue
 	enterOnly                       // API call: admit if there's room, never queue
-	reportOnly                      // status polling: never admit, never queue
+	reportOnly                      // status polling: never admit or queue (a dropped ticket rejoins)
 )
 
-// decide runs the session → ticket → new visitor flow and sets cookies.
-// Only HTML navigations may create a queue ticket, so bots and API calls
-// without cookies can't flood the queue.
-func (s *Server) decide(w http.ResponseWriter, r *http.Request, st *site.Site, nv newVisitor) outcome {
+// gate decides whether a request reaches the upstream.
+func (s *Server) gate(w http.ResponseWriter, r *http.Request, st *site.Site) {
+	nv := enterOnly
+	if wantsHTML(r) {
+		nv = enterAndQueue
+	}
+	if v := s.decide(w, r, st, nv); v.admitted() {
+		s.proxy(w, r, st)
+	} else {
+		s.reject(w, r, st, v)
+	}
+}
+
+// decide runs the session → ticket → new visitor flow, sets cookies, and
+// returns the verdict. Only HTML navigations may create a queue ticket, so
+// bots and API calls without cookies can't flood the queue.
+func (s *Server) decide(w http.ResponseWriter, r *http.Request, st *site.Site, nv newVisitor) verdict {
 	ctx, id := r.Context(), st.ID()
 	p := st.Params()
 
@@ -169,10 +187,10 @@ func (s *Server) decide(w http.ResponseWriter, r *http.Request, st *site.Site, n
 		if err != nil {
 			// Redis down: a validly signed, unexpired session keeps working.
 			s.Log.Warn("touch failed, trusting signed session", "site", id, "err", err)
-			return outcome{admitted: true}
+			return verdict{state: stateAdmitted}
 		}
 		if alive {
-			return outcome{admitted: true}
+			return verdict{state: stateAdmitted}
 		}
 		s.clearCookie(w, r, sessionCookie(id))
 	}
@@ -183,46 +201,79 @@ func (s *Server) decide(w http.ResponseWriter, r *http.Request, st *site.Site, n
 		res, err := s.Store.Poll(ctx, id, p, sid, tok.ID)
 		if err != nil {
 			s.Log.Error("poll failed", "site", id, "err", err)
-			return outcome{redisErr: true}
+			return verdict{state: stateUnavailable}
 		}
 		s.countCleanup(id, res)
-		if res.Admitted {
-			s.Metrics.Admitted.WithLabelValues(id, "queue").Inc()
+		switch {
+		case res.Admitted:
 			s.Metrics.Wait.WithLabelValues(id).Observe(res.Now.Sub(tok.Time).Seconds())
-			s.clearCookie(w, r, ticketCookie(id))
-			s.setSession(w, r, st, sid, res.Now)
-			return outcome{admitted: true}
+			return s.admit(w, r, st, sid, res.Now, "queue")
+		case !res.Unknown:
+			return s.waiting(st, res.Position)
 		}
-		if !res.Unknown {
-			return outcome{position: res.Position}
+		// The ticket was dropped (abandoned): re-join like a new visitor.
+		if nv == reportOnly {
+			nv = enterAndQueue
 		}
-		// Ticket was dropped (abandoned): treat as a new visitor.
 	}
 
 	// 3. New visitor.
 	if nv == reportOnly {
-		return outcome{}
+		return s.roomCheck(r, st)
 	}
 	sid, tid := token.NewID(), token.NewID()
 	res, err := s.Store.Enter(ctx, id, p, sid, tid, nv == enterAndQueue)
 	if err != nil {
 		s.Log.Error("enter failed", "site", id, "err", err)
-		return outcome{redisErr: true}
+		return verdict{state: stateUnavailable}
 	}
 	s.countCleanup(id, res)
 	if res.Admitted {
-		s.Metrics.Admitted.WithLabelValues(id, "direct").Inc()
-		s.clearCookie(w, r, ticketCookie(id))
-		s.setSession(w, r, st, sid, res.Now)
-		return outcome{admitted: true}
+		return s.admit(w, r, st, sid, res.Now, "direct")
 	}
 	if res.Position > 0 {
 		s.Metrics.Enqueued.WithLabelValues(id).Inc()
-		s.setCookie(w, r, ticketCookie(id), s.Signer.Encode(token.Token{
-			Kind: token.Ticket, Site: id, ID: tid, Time: res.Now,
-		}), ticketCookieTTL)
+		ticket := token.Token{Kind: token.Ticket, Site: id, ID: tid, Time: res.Now}
+		s.setCookie(w, r, ticketCookie(id), s.Signer.Encode(ticket), ticketCookieTTL)
 	}
-	return outcome{position: res.Position}
+	return s.waiting(st, res.Position)
+}
+
+// admit records an admission and gives the visitor a session cookie.
+func (s *Server) admit(w http.ResponseWriter, r *http.Request, st *site.Site, sid string, now time.Time, via string) verdict {
+	s.Metrics.Admitted.WithLabelValues(st.ID(), via).Inc()
+	s.clearCookie(w, r, ticketCookie(st.ID()))
+	maxTTL := time.Duration(st.Cfg.SessionMaxTTL)
+	session := token.Token{Kind: token.Session, Site: st.ID(), ID: sid, Time: now.Add(maxTTL)}
+	s.setCookie(w, r, sessionCookie(st.ID()), s.Signer.Encode(session), maxTTL)
+	return verdict{state: stateAdmitted}
+}
+
+// waiting is the verdict for a visitor who can't get in yet. pos is their
+// place in line, or 0 if they aren't queued.
+func (s *Server) waiting(st *site.Site, pos int64) verdict {
+	l := st.Limits()
+	switch {
+	case l.Paused:
+		return verdict{state: statePaused, position: pos}
+	case pos > 0:
+		return verdict{state: stateQueued, position: pos, eta: eta(pos, l)}
+	default:
+		return verdict{state: stateFull}
+	}
+}
+
+// roomCheck reports, without admitting anyone, whether a visitor with no
+// place in line could get in right now.
+func (s *Server) roomCheck(r *http.Request, st *site.Site) verdict {
+	active, queued, err := s.Store.Stats(r.Context(), st.ID())
+	if err != nil {
+		return verdict{state: stateUnavailable}
+	}
+	if l := st.Limits(); !l.Paused && queued == 0 && active < int64(l.MaxActive) {
+		return verdict{state: stateOpen}
+	}
+	return s.waiting(st, 0)
 }
 
 func (s *Server) countCleanup(site string, res store.Result) {
@@ -236,19 +287,9 @@ func (s *Server) countCleanup(site string, res store.Result) {
 
 // status is polled by the waiting page. It only reports: it never admits a
 // new visitor or creates a queue entry (that would let anyone polling it use
-// up capacity). The one exception: a request holding a ticket that was
-// dropped (abandoned) re-joins the back of the queue.
-//
-//	200 admitted | 429 queued, paused, full | 200 open | 503 unavailable
-//
-// "429" is the site's waiting_page.status (default 429).
+// up capacity). The one exception: a dropped ticket re-joins the line.
 func (s *Server) status(w http.ResponseWriter, r *http.Request, st *site.Site) {
-	nv := reportOnly
-	if _, ok := s.readToken(r, ticketCookie(st.ID()), token.Ticket, st.ID()); ok {
-		nv = enterAndQueue
-	}
-	o := s.decide(w, r, st, nv)
-	l := st.Limits()
+	v := s.decide(w, r, st, reportOnly)
 	resp := struct {
 		Status     string `json:"status"`
 		Admitted   bool   `json:"admitted"`
@@ -257,101 +298,73 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request, st *site.Site) {
 		ETASeconds *int64 `json:"eta_seconds"`
 		Paused     bool   `json:"paused,omitempty"`
 		Error      string `json:"error,omitempty"`
-	}{Admitted: o.admitted, Queued: o.position > 0, Position: o.position, Paused: l.Paused}
-
-	code := st.Cfg.WaitingPage.Status
-	switch {
-	case o.redisErr:
-		code, resp.Status, resp.Error = http.StatusServiceUnavailable, "unavailable", "unavailable"
-	case o.admitted:
-		code, resp.Status = http.StatusOK, "admitted"
-	case o.position > 0:
-		resp.Status, resp.ETASeconds = "queued", eta(o.position, l)
-		if l.Paused {
-			resp.Status = "paused"
-		}
-	default: // no place in line: is there room right now?
-		active, queued, err := s.Store.Stats(r.Context(), st.ID())
-		switch {
-		case err != nil:
-			code, resp.Status, resp.Error = http.StatusServiceUnavailable, "unavailable", "unavailable"
-		case l.Paused:
-			resp.Status = "paused"
-		case queued > 0 || active >= int64(l.MaxActive):
-			resp.Status = "full"
-		default:
-			code, resp.Status = http.StatusOK, "open" // load the site to get in
-		}
+	}{
+		Status: v.state, Admitted: v.admitted(), Queued: v.position > 0,
+		Position: v.position, ETASeconds: v.eta, Paused: st.Limits().Paused,
 	}
-	if code != http.StatusOK {
+	if v.state == stateUnavailable {
+		resp.Error = stateUnavailable
+	}
+	if v.code(st) != http.StatusOK {
 		w.Header().Set("Retry-After", "5")
 	}
-	writeJSON(w, code, resp)
+	writeJSON(w, v.code(st), resp)
 }
 
-// reject answers a request that can't reach the upstream yet: a redirect to
-// the site's custom waiting page, the built-in waiting page (HTML), or JSON.
-// The status is the site's waiting_page.status (default 429); a Redis outage
-// is always 503.
-func (s *Server) reject(w http.ResponseWriter, r *http.Request, st *site.Site, reason string, pos int64) {
-	s.Metrics.Rejected.WithLabelValues(st.ID(), reason).Inc()
-	l := st.Limits()
-	code := st.Cfg.WaitingPage.Status
-	if reason == "redis_down" {
-		code = http.StatusServiceUnavailable
-	}
+// reject answers a request that can't reach the upstream yet: JSON for API
+// calls, a redirect to the site's custom waiting page, or the built-in page.
+func (s *Server) reject(w http.ResponseWriter, r *http.Request, st *site.Site, v verdict) {
+	s.Metrics.Rejected.WithLabelValues(st.ID(), v.state).Inc()
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Retry-After", "5")
-	if wantsHTML(r) && st.Cfg.WaitingPage.Redirect != nil {
-		http.Redirect(w, r, s.redirectURL(r, st, reason, pos, eta(pos, l)), http.StatusFound)
-		return
-	}
-	if !wantsHTML(r) {
-		// status: queued | full (not queued) | paused | unavailable (Redis down)
-		body := map[string]any{"status": reason}
-		if reason == "redis_down" {
-			body["status"] = "unavailable"
+	switch {
+	case !wantsHTML(r):
+		body := map[string]any{"status": v.state}
+		if v.position > 0 {
+			body["position"], body["eta_seconds"] = v.position, v.eta
 		}
-		if pos > 0 {
-			body["position"], body["eta_seconds"] = pos, eta(pos, l)
-		}
-		writeJSON(w, code, body)
-		return
+		writeJSON(w, v.code(st), body)
+	case st.Cfg.WaitingPage.Redirect != nil:
+		http.Redirect(w, r, s.redirectURL(r, st, v), http.StatusFound)
+	default:
+		s.renderPage(w, r, st, v)
 	}
+}
+
+func (s *Server) renderPage(w http.ResponseWriter, r *http.Request, st *site.Site, v verdict) {
 	data := struct {
 		Title, Message, ETA string
 		Position            int64
 		Paused              bool
-	}{st.Cfg.WaitingPage.Title, st.Cfg.WaitingPage.Message, fmtETA(eta(pos, l)), pos, l.Paused}
+	}{st.Cfg.WaitingPage.Title, st.Cfg.WaitingPage.Message, fmtETA(v.eta), v.position, v.state == statePaused}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(code)
-	if r.Method != http.MethodHead {
-		if err := pageTmpl.Execute(w, data); err != nil {
-			s.Log.Error("render waiting page", "err", err)
-		}
+	w.WriteHeader(v.code(st))
+	if r.Method == http.MethodHead {
+		return
+	}
+	if err := pageTmpl.Execute(w, data); err != nil {
+		s.Log.Error("render waiting page", "err", err)
 	}
 }
 
 // redirectURL builds the custom waiting page URL. "return" is the URL the
 // user asked for; the custom page sends them back there to retry (their
 // ticket cookie is already set on this site's host).
-func (s *Server) redirectURL(r *http.Request, st *site.Site, reason string, pos int64, etaSec *int64) string {
-	u := *st.Cfg.WaitingPage.Redirect
+func (s *Server) redirectURL(r *http.Request, st *site.Site, v verdict) string {
 	scheme := "http"
 	if s.isHTTPS(r) {
 		scheme = "https"
 	}
-	if reason == "redis_down" {
-		reason = "unavailable"
+	etaSec := ""
+	if v.eta != nil {
+		etaSec = strconv.FormatInt(*v.eta, 10)
 	}
+	u := *st.Cfg.WaitingPage.Redirect
 	q := u.Query()
 	q.Set("site", st.ID())
-	q.Set("reason", reason)
-	q.Set("position", strconv.FormatInt(pos, 10))
-	q.Set("eta_seconds", "")
-	if etaSec != nil {
-		q.Set("eta_seconds", strconv.FormatInt(*etaSec, 10))
-	}
+	q.Set("reason", v.state)
+	q.Set("position", strconv.FormatInt(v.position, 10))
+	q.Set("eta_seconds", etaSec)
 	q.Set("return", scheme+"://"+r.Host+r.URL.RequestURI())
 	u.RawQuery = q.Encode()
 	return u.String()
@@ -406,12 +419,6 @@ func (s *Server) readToken(r *http.Request, name string, kind token.Kind, site s
 	return t, err == nil
 }
 
-func (s *Server) setSession(w http.ResponseWriter, r *http.Request, st *site.Site, sid string, now time.Time) {
-	maxTTL := time.Duration(st.Cfg.SessionMaxTTL)
-	v := s.Signer.Encode(token.Token{Kind: token.Session, Site: st.ID(), ID: sid, Time: now.Add(maxTTL)})
-	s.setCookie(w, r, sessionCookie(st.ID()), v, maxTTL)
-}
-
 func (s *Server) setCookie(w http.ResponseWriter, r *http.Request, name, value string, ttl time.Duration) {
 	http.SetCookie(w, &http.Cookie{
 		Name: name, Value: value, Path: "/", MaxAge: int(ttl.Seconds()),
@@ -419,12 +426,9 @@ func (s *Server) setCookie(w http.ResponseWriter, r *http.Request, name, value s
 	})
 }
 
+// clearCookie deletes a cookie the request carries.
 func (s *Server) clearCookie(w http.ResponseWriter, r *http.Request, name string) {
-	if _, err := r.Cookie(name); err != nil {
-		return
+	if _, err := r.Cookie(name); err == nil {
+		s.setCookie(w, r, name, "", -time.Second)
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name: name, Value: "", Path: "/", MaxAge: -1,
-		HttpOnly: true, Secure: s.isHTTPS(r), SameSite: http.SameSiteLaxMode,
-	})
 }
