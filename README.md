@@ -50,6 +50,8 @@ curl -c jar.txt -b jar.txt -H 'Host: site-a.localhost' localhost:8080/__wr/statu
 | Sites | `http://site-a.localhost:8080` (built-in 429 page), `http://site-b.localhost:8080` (redirects to a custom page) |
 | Example custom waiting page | `http://wait.localhost:8080` ([`deploy/dev/custom-wait/index.html`](deploy/dev/custom-wait/index.html)) |
 | Prometheus | `http://localhost:9091` |
+| wr1 directly (bypassing nginx) | gate `http://site-a.localhost:8081`, internal `http://localhost:9081` |
+| wr2 directly (bypassing nginx) | gate `http://site-a.localhost:8082`, internal `http://localhost:9082` |
 | Dev site config | `deploy/dev/sites.yaml` |
 
 ## 2. Configure your sites
@@ -140,10 +142,11 @@ curl -H "$T" http://<instance>:9090/__wr/admin/sites                     # all s
 curl -H "$T" http://<instance>:9090/__wr/admin/sites/concert-hall/stats  # one site
 ```
 
-In dev:
+In dev, each instance's internal port is published on localhost:
 
 ```bash
-docker compose exec wr1 curl -s -H 'Authorization: Bearer dev-admin-token' localhost:9090/__wr/admin/sites
+curl -s -H 'Authorization: Bearer dev-admin-token' localhost:9081/__wr/admin/sites   # wr1
+curl -s localhost:9082/metrics | grep '^waiting_room_'                              # wr2
 ```
 
 **Typical sale-day loop:**

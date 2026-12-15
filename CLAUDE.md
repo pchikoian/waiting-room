@@ -273,7 +273,10 @@ Stack (`docker-compose.yml`):
 
 - `dev`: Go toolbox (profile `tools`, only for `run`)
 - `wr1`, `wr2`: two waiting-room instances (`go run ./cmd/waiting-room`), to
-  exercise the multi-instance logic. Restart them after code changes:
+  exercise the multi-instance logic. Also reachable directly, bypassing nginx,
+  on **localhost only**: gate `wr1 :8081`, `wr2 :8082`; internal API
+  (`/metrics`, admin, health) `wr1 :9081`, `wr2 :9082`. Keep them bound to
+  `127.0.0.1`: the internal port carries the admin API. Restart them after code changes:
   `docker compose restart wr1 wr2`.
 - `redis`: `redis:8-alpine`, published on host `:6379`
 - `upstream-a`, `upstream-b`: `traefik/whoami` fake ticket systems

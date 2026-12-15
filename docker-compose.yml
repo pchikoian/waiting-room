@@ -48,10 +48,15 @@ services:
     profiles: [tools]
     command: bash
 
+  # Each instance is also reachable directly (bypassing nginx), localhost only:
+  #   public   gate:  wr1 :8081, wr2 :8082   e.g. curl site-a.localhost:8081/__wr/status
+  #   internal API:   wr1 :9081, wr2 :9082   e.g. curl localhost:9081/metrics
   wr1:
     <<: *wr
+    ports: ["127.0.0.1:8081:8080", "127.0.0.1:9081:9090"]
   wr2:
     <<: *wr
+    ports: ["127.0.0.1:8082:8080", "127.0.0.1:9082:9090"]
 
   redis:
     image: redis:8-alpine

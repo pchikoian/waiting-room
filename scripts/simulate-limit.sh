@@ -13,8 +13,7 @@ jars=$(mktemp -d)
 trap 'rm -rf "$jars"' EXIT
 
 stats() {
-  docker compose exec -T wr1 curl -s -H "Authorization: Bearer $ADMIN_TOKEN" \
-    "localhost:9090/__wr/admin/sites/$SITE/stats"
+  curl -s -H "Authorization: Bearer $ADMIN_TOKEN" "${ADMIN_URL:-http://localhost:9081}/__wr/admin/sites/$SITE/stats"
   echo
 }
 
