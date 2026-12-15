@@ -32,6 +32,7 @@ fairly (FIFO).
       max_active: 2000
       admit_rate_per_min: 600
       admit_burst: 50
+      paused: false            # true = admit nobody, everyone waits in line
       session_idle_ttl: 10m
       session_max_ttl: 60m
       queue_abandon_ttl: 60s
@@ -42,8 +43,11 @@ fairly (FIFO).
 - The site is chosen by matching the request `Host` (port stripped,
   case-insensitive). Unknown host → `404`. Never fall back to another site.
 - A host belongs to exactly one site. Config validation rejects duplicates.
-- Runtime overrides (limits, pause) are stored per site in Redis, so all
-  instances share them. Changing the file needs a restart (or `SIGHUP` reload, later).
+- **The sites file is the only source of truth** for all settings, including
+  `paused`. There is deliberately **no API that changes settings**. Don't add
+  one. To change a setting: edit the file, give every instance the same copy,
+  then do a rolling restart. Restarts are safe because the queue and sessions
+  live in Redis.
 
 ## Request flow
 
@@ -91,7 +95,6 @@ site's keys stay together if Redis Cluster is used later.
 - `wr:{site}:queue`: ZSET, member = ticket id, score = sequence from `INCR wr:{site}:seq` (FIFO)
 - `wr:{site}:queue:seen`: ZSET, ticket id → last poll time (for abandoning)
 - `wr:{site}:rate`: HASH token bucket `{tokens, ts}`
-- `wr:{site}:config`: HASH runtime overrides `{max_active, admit_rate_per_min, admit_burst, paused}`
 
 All admit/enqueue/touch/cleanup logic runs in **Lua scripts** so it stays
 atomic across instances. A script only touches one site's keys. Scripts return
@@ -122,11 +125,14 @@ traffic through to the ticket system when Redis is down.
 
 Public listener (`LISTEN_ADDR`, behind nginx):
 
-- `GET /__wr/status`: `{admitted, queued, position, eta_seconds, paused}` for
-  the waiting page's polling. Only a request with a ticket cookie can (re-)join
-  the queue here. Without one it never creates queue entries (`queued:false`).
-  `eta_seconds` is `null` when not queued, when paused, or when the site has no
-  admission rate (`admit_rate_per_min: 0`).
+- `GET /__wr/status`: `{status, admitted, queued, position, eta_seconds, paused}`
+  for the waiting page's polling. **Report-only:** it never admits a new
+  visitor or creates a queue entry, because that would let plain curl use up
+  slots and rate tokens. The one exception: a dropped ticket re-joins the back
+  of the queue. Codes: `200 admitted`, `200 open` (no cookie, site has room:
+  load the site), `429 queued|paused|full` + `Retry-After`, `503 unavailable`.
+  "429" is `waiting_page.status`. `eta_seconds` is `null` when not queued, when
+  paused, or when the site has no admission rate.
   Any other `/__wr/*` path → 404.
 - `/healthz`, `/readyz` only for unknown hosts (LB checks by IP). On a site's
   host they are proxied like any path.
@@ -134,12 +140,9 @@ Public listener (`LISTEN_ADDR`, behind nginx):
 Internal listener (`METRICS_ADDR`, e.g. `:9090`; never expose through nginx).
 The admin API lives **only** here, not on the public listener:
 
-- `GET /__wr/admin/sites`, `GET /__wr/admin/sites/{site}/stats`,
-  `GET|PUT /__wr/admin/sites/{site}/config`: protected by `ADMIN_TOKEN` bearer
-  header. Lets you change one site's limits or pause it at runtime for all instances.
-  PUT merges fields (`max_active`, `admit_rate_per_min`, `admit_burst`,
-  `paused`); DELETE clears all overrides. Disabled if `ADMIN_TOKEN` is empty.
-  Other instances pick changes up within ~2 s (refresh loop).
+- `GET /__wr/admin/sites`, `GET /__wr/admin/sites/{site}/stats`: **read-only**
+  stats (active, queued, limits from the file), protected by the `ADMIN_TOKEN`
+  bearer header. Disabled if `ADMIN_TOKEN` is empty. Any other method → 405.
 - `GET /healthz` (process up), `GET /readyz` (Redis reachable)
 - `GET /metrics`
 
@@ -153,7 +156,7 @@ kept low-cardinality: `site`, plus a small fixed set (`via`, `code` class,
 |---|---|---|---|
 | `waiting_room_active_sessions` | gauge | site | Users currently inside (read from Redis at scrape time) |
 | `waiting_room_queue_length` | gauge | site | Users waiting (read from Redis at scrape time) |
-| `waiting_room_max_active` / `waiting_room_admit_rate_per_min` | gauge | site | Effective limits (file + runtime overrides) |
+| `waiting_room_max_active` / `waiting_room_admit_rate_per_min` | gauge | site | Limits from the sites file |
 | `waiting_room_paused` | gauge | site | 1 if admission is paused |
 | `waiting_room_admitted_total` | counter | site, via=`direct`\|`queue` | Admissions |
 | `waiting_room_enqueued_total` | counter | site | Users who had to queue |

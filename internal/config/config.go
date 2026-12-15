@@ -130,6 +130,7 @@ type Site struct {
 	MaxActive       int         `yaml:"max_active"`
 	AdmitRatePerMin float64     `yaml:"admit_rate_per_min"` // 0 = no rate limit
 	AdmitBurst      int         `yaml:"admit_burst"`
+	Paused          bool        `yaml:"paused"` // hold everyone in the queue (no admissions)
 	SessionIdleTTL  Duration    `yaml:"session_idle_ttl"`
 	SessionMaxTTL   Duration    `yaml:"session_max_ttl"`
 	QueueAbandonTTL Duration    `yaml:"queue_abandon_ttl"`

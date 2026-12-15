@@ -127,7 +127,11 @@ type outcome struct {
 
 // gate decides whether a request reaches the upstream.
 func (s *Server) gate(w http.ResponseWriter, r *http.Request, st *site.Site) {
-	o := s.decide(w, r, st, wantsHTML(r))
+	nv := enterOnly
+	if wantsHTML(r) {
+		nv = enterAndQueue
+	}
+	o := s.decide(w, r, st, nv)
 	switch {
 	case o.admitted:
 		s.proxy(w, r, st)
@@ -142,10 +146,20 @@ func (s *Server) gate(w http.ResponseWriter, r *http.Request, st *site.Site) {
 	}
 }
 
+// newVisitor says what decide may do for a visitor with no valid session or
+// queued ticket.
+type newVisitor int
+
+const (
+	enterAndQueue newVisitor = iota // HTML navigation: admit if there's room, else queue
+	enterOnly                       // API call: admit if there's room, never queue
+	reportOnly                      // status polling: never admit, never queue
+)
+
 // decide runs the session → ticket → new visitor flow and sets cookies.
-// Only HTML navigations (enqueue=true) may create a queue ticket, so bots and
-// API calls without cookies can't flood the queue.
-func (s *Server) decide(w http.ResponseWriter, r *http.Request, st *site.Site, enqueue bool) outcome {
+// Only HTML navigations may create a queue ticket, so bots and API calls
+// without cookies can't flood the queue.
+func (s *Server) decide(w http.ResponseWriter, r *http.Request, st *site.Site, nv newVisitor) outcome {
 	ctx, id := r.Context(), st.ID()
 	p := st.Params()
 
@@ -186,8 +200,11 @@ func (s *Server) decide(w http.ResponseWriter, r *http.Request, st *site.Site, e
 	}
 
 	// 3. New visitor.
+	if nv == reportOnly {
+		return outcome{}
+	}
 	sid, tid := token.NewID(), token.NewID()
-	res, err := s.Store.Enter(ctx, id, p, sid, tid, enqueue)
+	res, err := s.Store.Enter(ctx, id, p, sid, tid, nv == enterAndQueue)
 	if err != nil {
 		s.Log.Error("enter failed", "site", id, "err", err)
 		return outcome{redisErr: true}
@@ -217,25 +234,57 @@ func (s *Server) countCleanup(site string, res store.Result) {
 	}
 }
 
-// status is polled by the waiting page.
-// Only a request that already holds a ticket cookie may (re-)join the queue
-// here; without one, polling this endpoint must not create queue entries.
+// status is polled by the waiting page. It only reports: it never admits a
+// new visitor or creates a queue entry (that would let anyone polling it use
+// up capacity). The one exception: a request holding a ticket that was
+// dropped (abandoned) re-joins the back of the queue.
+//
+//	200 admitted | 429 queued, paused, full | 200 open | 503 unavailable
+//
+// "429" is the site's waiting_page.status (default 429).
 func (s *Server) status(w http.ResponseWriter, r *http.Request, st *site.Site) {
-	_, hasTicket := s.readToken(r, ticketCookie(st.ID()), token.Ticket, st.ID())
-	o := s.decide(w, r, st, hasTicket)
+	nv := reportOnly
+	if _, ok := s.readToken(r, ticketCookie(st.ID()), token.Ticket, st.ID()); ok {
+		nv = enterAndQueue
+	}
+	o := s.decide(w, r, st, nv)
+	l := st.Limits()
 	resp := struct {
+		Status     string `json:"status"`
 		Admitted   bool   `json:"admitted"`
 		Queued     bool   `json:"queued"`
 		Position   int64  `json:"position,omitempty"`
 		ETASeconds *int64 `json:"eta_seconds"`
 		Paused     bool   `json:"paused,omitempty"`
 		Error      string `json:"error,omitempty"`
-	}{Admitted: o.admitted, Queued: o.position > 0, Position: o.position, Paused: st.Limits().Paused}
-	code := http.StatusOK
-	if o.redisErr {
-		code, resp.Error = http.StatusServiceUnavailable, "unavailable"
-	} else if !o.admitted {
-		resp.ETASeconds = eta(o.position, st.Limits())
+	}{Admitted: o.admitted, Queued: o.position > 0, Position: o.position, Paused: l.Paused}
+
+	code := st.Cfg.WaitingPage.Status
+	switch {
+	case o.redisErr:
+		code, resp.Status, resp.Error = http.StatusServiceUnavailable, "unavailable", "unavailable"
+	case o.admitted:
+		code, resp.Status = http.StatusOK, "admitted"
+	case o.position > 0:
+		resp.Status, resp.ETASeconds = "queued", eta(o.position, l)
+		if l.Paused {
+			resp.Status = "paused"
+		}
+	default: // no place in line: is there room right now?
+		active, queued, err := s.Store.Stats(r.Context(), st.ID())
+		switch {
+		case err != nil:
+			code, resp.Status, resp.Error = http.StatusServiceUnavailable, "unavailable", "unavailable"
+		case l.Paused:
+			resp.Status = "paused"
+		case queued > 0 || active >= int64(l.MaxActive):
+			resp.Status = "full"
+		default:
+			code, resp.Status = http.StatusOK, "open" // load the site to get in
+		}
+	}
+	if code != http.StatusOK {
+		w.Header().Set("Retry-After", "5")
 	}
 	writeJSON(w, code, resp)
 }

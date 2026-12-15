@@ -219,33 +219,6 @@ func TestPollUnknownTicket(t *testing.T) {
 	}
 }
 
-func TestOverridesRoundTrip(t *testing.T) {
-	s, _ := newStore(t)
-	ctx := context.Background()
-	n, r, b := 5, 12.5, 3
-	paused := true
-	if err := s.SetOverrides(ctx, "a", Overrides{MaxActive: &n, AdmitRatePerMin: &r}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.SetOverrides(ctx, "a", Overrides{AdmitBurst: &b, Paused: &paused}); err != nil {
-		t.Fatal(err)
-	}
-	o, err := s.GetOverrides(ctx, "a")
-	if err != nil || *o.MaxActive != 5 || *o.AdmitRatePerMin != 12.5 || *o.AdmitBurst != 3 || !*o.Paused {
-		t.Fatalf("overrides = %+v %v", o, err)
-	}
-	if err := s.ClearOverrides(ctx, "a"); err != nil {
-		t.Fatal(err)
-	}
-	if o, _ := s.GetOverrides(ctx, "a"); o.MaxActive != nil {
-		t.Fatal("not cleared")
-	}
-	bad := -1
-	if (Overrides{MaxActive: &bad}).Validate() == nil {
-		t.Fatal("expected validation error")
-	}
-}
-
 func mustEnter(t *testing.T, s *Store, p Params, sid, tid string) Result {
 	t.Helper()
 	return mustEnterSite(t, s, "a", p, sid, tid)

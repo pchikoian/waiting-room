@@ -59,6 +59,11 @@ sites:
     admit_rate_per_min: 60
     waiting_page:
       redirect_url: https://wait.example.test/queue?brand=c
+  - id: site-d
+    hosts: [d.test]
+    upstream: ` + up.URL + `
+    max_active: 5
+    paused: true
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -190,9 +195,11 @@ func TestStatusWithoutTicketDoesNotEnqueue(t *testing.T) {
 	e.browser(t, "a.test").get("/", html) // fill the site
 	<-e.upstream
 	for range 3 {
-		_, body := e.browser(t, "a.test").get("/__wr/status", "application/json")
-		if !strings.Contains(body, `"queued":false`) || strings.Contains(body, "position") {
-			t.Fatalf("status without ticket = %s", body)
+		resp, body := e.browser(t, "a.test").get("/__wr/status", "application/json")
+		if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" ||
+			!strings.Contains(body, `"status":"full"`) || !strings.Contains(body, `"queued":false`) ||
+			strings.Contains(body, "position") {
+			t.Fatalf("status without ticket = %d %s", resp.StatusCode, body)
 		}
 	}
 	if _, q, _ := e.srv.Store.Stats(t.Context(), "site-a"); q != 0 {
@@ -291,37 +298,76 @@ func TestAdminAndMetrics(t *testing.T) {
 	if code, _ := do("GET", "/__wr/admin/sites", "", "wrong"); code != 401 {
 		t.Fatalf("bad token: %d", code)
 	}
-	if code, body := do("PUT", "/__wr/admin/sites/site-a/config", `{"max_active":3,"paused":true}`, "secret"); code != 200 ||
-		!strings.Contains(body, `"max_active":3`) {
-		t.Fatalf("put: %d %s", code, body)
-	}
-	if code, _ := do("PUT", "/__wr/admin/sites/site-a/config", `{"max_active":0}`, "secret"); code != 400 {
-		t.Fatalf("invalid put: %d", code)
+	if code, body := do("GET", "/__wr/admin/sites/site-a/stats", "", "secret"); code != 200 ||
+		!strings.Contains(body, `"max_active":1`) {
+		t.Fatalf("stats: %d %s", code, body)
 	}
 	if code, _ := do("GET", "/__wr/admin/sites/nope/stats", "", "secret"); code != 404 {
 		t.Fatalf("unknown site: %d", code)
 	}
-
-	// Paused: a newcomer is held even though there is capacity.
-	resp, body := e.browser(t, "a.test").get("/", html)
-	if resp.StatusCode != http.StatusTooManyRequests || !strings.Contains(body, "paused") {
-		t.Fatalf("paused site let user in: %q", body[:min(100, len(body))])
+	// Settings can't be changed over HTTP: the sites file is the only truth.
+	for _, m := range []string{"PUT", "POST", "PATCH", "DELETE"} {
+		if code, _ := do(m, "/__wr/admin/sites/site-a/config", `{"max_active":99}`, "secret"); code != 404 && code != 405 {
+			t.Fatalf("%s config: %d, want 404/405", m, code)
+		}
+		if code, _ := do(m, "/__wr/admin/sites/site-a/stats", `{}`, "secret"); code != 405 {
+			t.Fatalf("%s stats: %d, want 405", m, code)
+		}
 	}
-	if code, _ := do("DELETE", "/__wr/admin/sites/site-a/config", "", "secret"); code != 200 {
-		t.Fatalf("delete: %d", code)
+
+	// paused: true in the file holds a newcomer even though there is capacity.
+	resp, body := e.browser(t, "d.test").get("/", html)
+	if resp.StatusCode != http.StatusTooManyRequests || !strings.Contains(body, "paused") {
+		t.Fatalf("paused site let user in: %d %q", resp.StatusCode, body[:min(100, len(body))])
 	}
 
 	_, body = do("GET", "/metrics", "", "")
 	for _, want := range []string{
-		`waiting_room_rejected_total{reason="paused",site="site-a"} 1`,
-		`waiting_room_enqueued_total{site="site-a"} 1`,
-		`waiting_room_queue_length{site="site-a"} 1`,
+		`waiting_room_rejected_total{reason="paused",site="site-d"} 1`,
+		`waiting_room_enqueued_total{site="site-d"} 1`,
+		`waiting_room_queue_length{site="site-d"} 1`,
+		`waiting_room_paused{site="site-d"} 1`,
 		`waiting_room_max_active{site="site-b"} 1`,
 		`waiting_room_redis_duration_seconds_bucket`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("metrics missing %s", want)
 		}
+	}
+}
+
+// Polling status without cookies must never admit anyone: otherwise anyone
+// could use up capacity and admission tokens with plain curl.
+func TestStatusNeverAdmitsNewVisitors(t *testing.T) {
+	e := setup(t)
+	for range 5 {
+		resp, body := e.browser(t, "a.test").get("/__wr/status", "application/json")
+		if resp.StatusCode != http.StatusOK || !strings.Contains(body, `"status":"open"`) ||
+			!strings.Contains(body, `"admitted":false`) {
+			t.Fatalf("status on an open site = %d %s", resp.StatusCode, body)
+		}
+		for _, c := range resp.Cookies() {
+			if strings.HasPrefix(c.Name, "wr_") {
+				t.Fatalf("status set cookie %s", c.Name)
+			}
+		}
+	}
+	if a, q, _ := e.srv.Store.Stats(t.Context(), "site-a"); a != 0 || q != 0 {
+		t.Fatalf("status polling took slots: active=%d queued=%d", a, q)
+	}
+
+	// Inside: 200 admitted. Queued: 429 with position.
+	alice, bob := e.browser(t, "a.test"), e.browser(t, "a.test")
+	alice.get("/", html)
+	<-e.upstream
+	if resp, body := alice.get("/__wr/status", "application/json"); resp.StatusCode != 200 ||
+		!strings.Contains(body, `"status":"admitted"`) {
+		t.Fatalf("admitted status = %d %s", resp.StatusCode, body)
+	}
+	bob.get("/", html)
+	if resp, body := bob.get("/__wr/status", "application/json"); resp.StatusCode != http.StatusTooManyRequests ||
+		!strings.Contains(body, `"status":"queued"`) || !strings.Contains(body, `"position":1`) {
+		t.Fatalf("queued status = %d %s", resp.StatusCode, body)
 	}
 }
 

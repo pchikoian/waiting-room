@@ -18,7 +18,7 @@ arrival order, as slots free up.
 
 - Two limits per site: **max users inside at once** and **max admissions per minute**
 - Several instances share state in Redis (no sticky sessions needed)
-- Admin API to change limits or pause a site at runtime
+- One YAML file is the only source of truth for settings (read-only stats API)
 - Prometheus metrics and alert rules
 
 ## 1. Try it locally
@@ -64,6 +64,7 @@ sites:
     max_active: 1500                  # most users inside at once
     admit_rate_per_min: 300           # most users let in per minute (0 = no rate limit)
     admit_burst: 50                   # optional, default = rate/6
+    paused: false                     # true = hold everyone in line, admit nobody
     session_idle_ttl: 10m             # inside user idle this long → slot freed
     session_max_ttl: 60m              # inside user always ends after this
     queue_abandon_ttl: 60s            # waiting page closed this long → loses their place
@@ -114,26 +115,32 @@ Rules for your page:
 A ready-to-copy example is in
 [`deploy/dev/custom-wait/index.html`](deploy/dev/custom-wait/index.html).
 
-## 3. Change limits during a sale (admin API)
+## 3. Change limits during a sale
 
-The admin API is only on the internal port (9090), never through nginx. A
-change on one instance reaches all of them within about 2 seconds, and stays in
-effect until you reset it.
+`sites.yaml` is the **only** source of truth. There is no API that changes
+settings. To change a limit or pause a site:
+
+1. Edit `sites.yaml`, for example `max_active: 2000`, `admit_rate_per_min: 600`
+   or `paused: true` (holds everyone in line; they keep their place).
+2. Give **every instance the same file**.
+3. Restart the instances **one at a time** (rolling restart). In dev:
+   `make restart`.
+
+Nobody loses their place or their session during a restart: the queue and
+sessions live in Redis, and cookies stay valid because every instance uses the
+same `COOKIE_SECRET`. During the roll, instances with the old and new file
+briefly apply different limits.
+
+To **watch** a site, use the read-only stats API on the internal port (9090,
+never through nginx):
 
 ```bash
 T='Authorization: Bearer <ADMIN_TOKEN>'
-A=http://<instance>:9090/__wr/admin/sites
-
-curl -H "$T" $A                                        # all sites: active, queued, limits
-curl -H "$T" $A/concert-hall/stats                     # one site
-curl -H "$T" -X PUT -d '{"max_active":2000}' $A/concert-hall/config        # raise capacity
-curl -H "$T" -X PUT -d '{"admit_rate_per_min":600}' $A/concert-hall/config # let people in faster
-curl -H "$T" -X PUT -d '{"paused":true}' $A/concert-hall/config            # hold everyone (keeps their place)
-curl -H "$T" -X PUT -d '{"paused":false}' $A/concert-hall/config
-curl -H "$T" -X DELETE $A/concert-hall/config          # back to sites.yaml values
+curl -H "$T" http://<instance>:9090/__wr/admin/sites                     # all sites: active, queued, limits
+curl -H "$T" http://<instance>:9090/__wr/admin/sites/concert-hall/stats  # one site
 ```
 
-In dev, run these inside a container:
+In dev:
 
 ```bash
 docker compose exec wr1 curl -s -H 'Authorization: Bearer dev-admin-token' localhost:9090/__wr/admin/sites
@@ -141,9 +148,10 @@ docker compose exec wr1 curl -s -H 'Authorization: Bearer dev-admin-token' local
 
 **Typical sale-day loop:**
 
-1. Watch the queue length and the ticket system's error rate.
-2. If the ticket system is healthy, raise `max_active` or the rate.
-3. If it struggles, lower them or pause.
+1. Watch the queue length and the ticket system's error rate (stats API or Prometheus).
+2. If the ticket system is healthy, raise `max_active` or the rate in
+   `sites.yaml` and roll the instances.
+3. If it struggles, lower them, or set `paused: true`, and roll.
 
 ## 4. Deploy to production
 
@@ -156,7 +164,7 @@ docker compose exec wr1 curl -s -H 'Authorization: Bearer dev-admin-token' local
    | `CONFIG_FILE` | `/etc/waiting-room/sites.yaml` | your sites |
    | `REDIS_ADDR` / `REDIS_PASSWORD` / `REDIS_DB` | `redis:6379` | shared by all instances |
    | `COOKIE_SECRET` | 32+ random chars | **same on every instance** |
-   | `ADMIN_TOKEN` | random | empty = admin API off |
+   | `ADMIN_TOKEN` | random | for the read-only stats API; empty = off |
    | `TRUSTED_PROXIES` | `10.0.0.0/8` | your nginx addresses |
    | `LISTEN_ADDR` / `METRICS_ADDR` | `:8080` / `:9090` | public / internal ports |
 
@@ -190,10 +198,20 @@ docker compose exec wr1 curl -s -H 'Authorization: Bearer dev-admin-token' local
   "please wait" page. The ticket system is never left unprotected.
 - **API calls without cookies** (including plain curl) are turned away when the
   site is full (`429 {"status":"full"}`), not queued. That keeps bots out of the line.
+- **`/__wr/status`** only reports and never lets anyone in:
+
+  | HTTP | `status` | Meaning |
+  |---|---|---|
+  | 200 | `admitted` | you're inside |
+  | 429 | `queued` | in line (`position`, `eta_seconds`); keep polling per `Retry-After` |
+  | 429 | `paused` | admission paused; you keep your place |
+  | 429 | `full` | no cookie and no room: load the site as a browser to join the line |
+  | 200 | `open` | no cookie but there's room: load the site to get in |
+  | 503 | `unavailable` | Redis down |
 - **Estimated wait** is `null` when the site has no admission rate, or when
   it's paused.
-- **`sites.yaml` changes** need a restart (`make restart` in dev). For quick
-  changes, use the admin API.
+- **`sites.yaml` changes** need a restart. Restart instances one at a time;
+  `make restart` in dev.
 - **Not built yet:** one person can hold several places with several browsers,
   and there's no bot protection.
 
@@ -211,7 +229,7 @@ make restart                          # pick up code changes in the running stac
 | `internal/config/` | env + sites YAML parsing and validation |
 | `internal/store/` | Redis state and Lua scripts (atomic admit/queue logic) |
 | `internal/site/` | host → site lookup, effective limits |
-| `internal/server/` | gate, reverse proxy, waiting page, admin API |
+| `internal/server/` | gate, reverse proxy, waiting page, read-only stats API |
 | `internal/metrics/` | Prometheus metrics |
 | `internal/token/` | signed cookies |
 | `deploy/` | dev and production nginx, Prometheus configs |

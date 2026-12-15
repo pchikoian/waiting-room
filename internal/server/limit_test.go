@@ -163,10 +163,13 @@ func (u *user) poll() (status, error) {
 	if err != nil {
 		return s, err
 	}
-	if code != http.StatusOK {
-		return s, fmt.Errorf("%s: status %d: %s", u.name, code, body)
+	if err := json.Unmarshal([]byte(body), &s); err != nil {
+		return s, err
 	}
-	return s, json.Unmarshal([]byte(body), &s)
+	if want := map[bool]int{true: http.StatusOK, false: http.StatusTooManyRequests}[s.Admitted]; code != want {
+		return s, fmt.Errorf("%s: status %d, want %d: %s", u.name, code, want, body)
+	}
+	return s, nil
 }
 
 // TestUsersOverLimitGoToWaitingRoom: users arrive one by one. The first

@@ -126,7 +126,7 @@ func (m *Metrics) RegisterSiteGauges(fn SnapshotFunc, ttl time.Duration) {
 var (
 	descActive    = prometheus.NewDesc(ns+"_active_sessions", "Users currently admitted (same value on every instance: use max by (site)).", []string{"site"}, nil)
 	descQueue     = prometheus.NewDesc(ns+"_queue_length", "Users waiting in the queue (same value on every instance: use max by (site)).", []string{"site"}, nil)
-	descMaxActive = prometheus.NewDesc(ns+"_max_active", "Effective max active users.", []string{"site"}, nil)
+	descMaxActive = prometheus.NewDesc(ns+"_max_active", "Max active users (from the sites file).", []string{"site"}, nil)
 	descRate      = prometheus.NewDesc(ns+"_admit_rate_per_min", "Effective admission rate (0 = unlimited).", []string{"site"}, nil)
 	descPaused    = prometheus.NewDesc(ns+"_paused", "1 if admission is paused.", []string{"site"}, nil)
 )

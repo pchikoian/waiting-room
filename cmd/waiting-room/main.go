@@ -55,12 +55,6 @@ func run(ctx context.Context, log *slog.Logger) error {
 	st := store.New(rdb, m)
 	reg := site.NewRegistry(sites)
 
-	// Load runtime overrides before serving; continue without them if Redis is down.
-	if err := reg.Refresh(ctx, st.GetOverrides); err != nil {
-		log.Warn("initial overrides load failed", "err", err)
-	}
-	go reg.RefreshLoop(ctx, st.GetOverrides, 2*time.Second, log)
-
 	srv := server.New(server.Options{
 		Registry: reg, Store: st, Signer: token.NewSigner(env.CookieSecret), Metrics: m,
 		Log: log, AdminToken: env.AdminToken, TrustedProxies: env.TrustedProxies,

@@ -5,9 +5,7 @@ package store
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"math"
 	"strconv"
 	"time"
 
@@ -58,8 +56,6 @@ func keys(site string) []string {
 	p := "wr:{" + site + "}:"
 	return []string{p + "active", p + "queue", p + "queue:seen", p + "rate", p + "seq"}
 }
-
-func configKey(site string) string { return "wr:{" + site + "}:config" }
 
 // prelude: clock, arguments, cleanup of expired sessions and abandoned
 // tickets, and a token bucket. Cleanup is bounded per call to keep scripts short.
@@ -231,103 +227,6 @@ func (s *Store) Stats(ctx context.Context, site string) (active, queued int64, e
 		return 0, 0, fmt.Errorf("store stats: unexpected reply %v", v)
 	}
 	return v[0], v[1], nil
-}
-
-// Overrides are runtime limit changes made via the admin API, shared by all
-// instances. Nil fields mean "use the value from the sites file".
-type Overrides struct {
-	MaxActive       *int     `json:"max_active,omitempty"`
-	AdmitRatePerMin *float64 `json:"admit_rate_per_min,omitempty"`
-	AdmitBurst      *int     `json:"admit_burst,omitempty"`
-	Paused          *bool    `json:"paused,omitempty"`
-}
-
-// Validate rejects nonsensical values.
-func (o Overrides) Validate() error {
-	var errs []error
-	if o.MaxActive != nil && *o.MaxActive <= 0 {
-		errs = append(errs, errors.New("max_active must be > 0"))
-	}
-	if o.AdmitRatePerMin != nil && (*o.AdmitRatePerMin < 0 || math.IsNaN(*o.AdmitRatePerMin) || math.IsInf(*o.AdmitRatePerMin, 0)) {
-		errs = append(errs, errors.New("admit_rate_per_min must be >= 0"))
-	}
-	if o.AdmitBurst != nil && *o.AdmitBurst < 1 {
-		errs = append(errs, errors.New("admit_burst must be >= 1"))
-	}
-	return errors.Join(errs...)
-}
-
-// GetOverrides loads a site's runtime overrides.
-func (s *Store) GetOverrides(ctx context.Context, site string) (Overrides, error) {
-	start := time.Now()
-	m, err := s.rdb.HGetAll(ctx, configKey(site)).Result()
-	s.observe("get_config", start, err)
-	if err != nil {
-		return Overrides{}, fmt.Errorf("store get overrides: %w", err)
-	}
-	var o Overrides
-	if v, ok := m["max_active"]; ok {
-		if n, err := strconv.Atoi(v); err == nil {
-			o.MaxActive = &n
-		}
-	}
-	if v, ok := m["admit_rate_per_min"]; ok {
-		if f, err := strconv.ParseFloat(v, 64); err == nil {
-			o.AdmitRatePerMin = &f
-		}
-	}
-	if v, ok := m["admit_burst"]; ok {
-		if n, err := strconv.Atoi(v); err == nil {
-			o.AdmitBurst = &n
-		}
-	}
-	if v, ok := m["paused"]; ok {
-		b := v == "1"
-		o.Paused = &b
-	}
-	return o, nil
-}
-
-// SetOverrides merges the non-nil fields of o into a site's overrides.
-func (s *Store) SetOverrides(ctx context.Context, site string, o Overrides) error {
-	var kv []any
-	if o.MaxActive != nil {
-		kv = append(kv, "max_active", *o.MaxActive)
-	}
-	if o.AdmitRatePerMin != nil {
-		kv = append(kv, "admit_rate_per_min", strconv.FormatFloat(*o.AdmitRatePerMin, 'f', -1, 64))
-	}
-	if o.AdmitBurst != nil {
-		kv = append(kv, "admit_burst", *o.AdmitBurst)
-	}
-	if o.Paused != nil {
-		p := "0"
-		if *o.Paused {
-			p = "1"
-		}
-		kv = append(kv, "paused", p)
-	}
-	if len(kv) == 0 {
-		return nil
-	}
-	start := time.Now()
-	err := s.rdb.HSet(ctx, configKey(site), kv...).Err()
-	s.observe("set_config", start, err)
-	if err != nil {
-		return fmt.Errorf("store set overrides: %w", err)
-	}
-	return nil
-}
-
-// ClearOverrides removes all of a site's runtime overrides.
-func (s *Store) ClearOverrides(ctx context.Context, site string) error {
-	start := time.Now()
-	err := s.rdb.Del(ctx, configKey(site)).Err()
-	s.observe("set_config", start, err)
-	if err != nil {
-		return fmt.Errorf("store clear overrides: %w", err)
-	}
-	return nil
 }
 
 // Ping checks Redis connectivity.
