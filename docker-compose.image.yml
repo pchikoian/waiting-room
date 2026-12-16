@@ -1,0 +1,44 @@
+# Test a built waiting-room image (not `go run`) behind nginx, with Redis and
+# two fake upstreams. Used by scripts/verify-image.sh, locally and in CI.
+#   WR_IMAGE=ghcr.io/pchikoian/waiting-room:sha-abc1234 make verify-image
+# Uses the same host ports as the dev stack, so run `make down` first.
+
+x-wr: &wr
+  image: ${WR_IMAGE:-ghcr.io/pchikoian/waiting-room:latest}
+  depends_on: [redis, upstream-a, upstream-b]
+  volumes:
+    - ${WR_SITES:-./deploy/dev/sites.yaml}:/etc/waiting-room/sites.yaml:ro
+  environment:
+    LISTEN_ADDR: ":8080"
+    METRICS_ADDR: ":9090"
+    CONFIG_FILE: /etc/waiting-room/sites.yaml
+    REDIS_ADDR: redis:6379
+    COOKIE_SECRET: test-only-cookie-secret-change-me-0123456789
+    ADMIN_TOKEN: dev-admin-token
+    TRUSTED_PROXIES: 0.0.0.0/0
+
+services:
+  wr1:
+    <<: *wr
+    ports: ["127.0.0.1:9081:9090"]
+  wr2:
+    <<: *wr
+    ports: ["127.0.0.1:9082:9090"]
+
+  redis:
+    image: redis:8-alpine
+
+  upstream-a:
+    image: traefik/whoami:latest
+    command: --name site-a
+  upstream-b:
+    image: traefik/whoami:latest
+    command: --name site-b
+
+  nginx:
+    image: nginx:1.29-alpine
+    ports: ["127.0.0.1:8080:80"]
+    volumes:
+      - ./deploy/nginx/dev.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/dev/custom-wait:/usr/share/nginx/custom-wait:ro
+    depends_on: [wr1, wr2]

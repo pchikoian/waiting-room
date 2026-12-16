@@ -1,0 +1,37 @@
+# Example Ingress (ingress-nginx). Routes public traffic to waiting-room:80
+# while preserving the original Host header so waiting-room can match sites.yaml.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: waiting-room
+  labels:
+    app.kubernetes.io/name: waiting-room
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "60"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: tickets-a.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: waiting-room
+                port:
+                  number: 80
+    - host: tickets-b.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: waiting-room
+                port:
+                  number: 80
+  # tls:
+  #   - hosts: [tickets-a.example.com, tickets-b.example.com]
+  #     secretName: waiting-room-tls

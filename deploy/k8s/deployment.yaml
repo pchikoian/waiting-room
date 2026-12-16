@@ -1,0 +1,129 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: waiting-room
+  labels:
+    app.kubernetes.io/name: waiting-room
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: waiting-room
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: waiting-room
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: waiting-room
+                topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: waiting-room
+          # Pin to a sha-<commit> tag in production for exact rollbacks.
+          image: ghcr.io/pchikoian/waiting-room:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          env:
+            - name: LISTEN_ADDR
+              value: ":8080"
+            - name: METRICS_ADDR
+              value: ":9090"
+            - name: CONFIG_FILE
+              value: "/etc/waiting-room/sites.yaml"
+            # Adjust to your cluster/ingress controller CIDR so X-Forwarded-* is trusted.
+            - name: TRUSTED_PROXIES
+              value: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+            # External Redis connection & shared secrets (must be identical across all pods).
+            - name: REDIS_ADDR
+              valueFrom:
+                secretKeyRef:
+                  name: waiting-room-secret
+                  key: REDIS_ADDR
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: waiting-room-secret
+                  key: REDIS_PASSWORD
+                  optional: true
+            - name: REDIS_DB
+              valueFrom:
+                secretKeyRef:
+                  name: waiting-room-secret
+                  key: REDIS_DB
+                  optional: true
+            - name: COOKIE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: waiting-room-secret
+                  key: COOKIE_SECRET
+            - name: ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: waiting-room-secret
+                  key: ADMIN_TOKEN
+                  optional: true
+          volumeMounts:
+            - name: sites-config
+              mountPath: /etc/waiting-room
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: sites-config
+          configMap:
+            name: waiting-room-sites
+            items:
+              - key: sites.yaml
+                path: sites.yaml
