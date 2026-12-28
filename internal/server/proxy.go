@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"waitingroom/internal/site"
+	"waitingroom/internal/token"
 )
 
 func defaultTransport() *http.Transport {
@@ -39,7 +41,8 @@ func (s *Server) newProxy(st *site.Site) *httputil.ReverseProxy {
 			s.setForwarded(pr)
 			stripOwnCookies(pr.Out)
 		},
-		Transport:     s.Transport,
+		ModifyResponse: s.modifyResponse,
+		Transport:      s.Transport,
 		FlushInterval: -1, // stream responses (SSE, long polling) immediately
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, r.Context().Err()) {
@@ -50,6 +53,66 @@ func (s *Server) newProxy(st *site.Site) *httputil.ReverseProxy {
 			w.WriteHeader(http.StatusBadGateway)
 		},
 	}
+}
+
+func (s *Server) modifyResponse(resp *http.Response) error {
+	h, ok := resp.Request.Context().Value(expireCtxKey{}).(*expireHook)
+	if !ok || h == nil {
+		return nil
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusBadRequest {
+		return nil
+	}
+
+	cookieName := sessionCookie(h.siteID)
+	deleteIfHad := func() *http.Cookie {
+		if !h.hadCookie {
+			return nil
+		}
+		return newSessionCookie(cookieName, "", -1, h.secure)
+	}
+
+	res, err := s.Store.Expire(resp.Request.Context(), h.siteID, h.sid, h.grace)
+	if err != nil {
+		s.Log.Warn("expire failed", "site", h.siteID, "err", err)
+		if h.grace <= 0 {
+			replaceSessionCookie(h.w, cookieName, deleteIfHad())
+			return nil
+		}
+		exp := time.Now().Add(h.grace)
+		if h.maxExp.Before(exp) {
+			exp = h.maxExp
+		}
+		ttl := time.Until(exp)
+		if ttl <= 0 {
+			replaceSessionCookie(h.w, cookieName, deleteIfHad())
+			return nil
+		}
+		tok := token.Token{Kind: token.Session, Site: h.siteID, ID: h.sid, Time: exp}
+		replaceSessionCookie(h.w, cookieName, newSessionCookie(cookieName, s.Signer.Encode(tok), max(1, int(math.Ceil(ttl.Seconds()))), h.secure))
+		return nil
+	}
+
+	switch {
+	case res.Removed:
+		s.Metrics.SessionsExpired.WithLabelValues(h.siteID).Inc()
+		s.Metrics.SessionEarlyExpires.WithLabelValues(h.siteID).Inc()
+		replaceSessionCookie(h.w, cookieName, deleteIfHad())
+	case res.Shortened:
+		if res.Changed {
+			s.Metrics.SessionEarlyExpires.WithLabelValues(h.siteID).Inc()
+		}
+		ttl := res.ExpiresAt.Sub(res.Now)
+		if ttl <= 0 {
+			replaceSessionCookie(h.w, cookieName, deleteIfHad())
+			return nil
+		}
+		tok := token.Token{Kind: token.Session, Site: h.siteID, ID: h.sid, Time: res.ExpiresAt}
+		replaceSessionCookie(h.w, cookieName, newSessionCookie(cookieName, s.Signer.Encode(tok), max(1, int(math.Ceil(ttl.Seconds()))), h.secure))
+	default:
+		replaceSessionCookie(h.w, cookieName, deleteIfHad())
+	}
+	return nil
 }
 
 func (s *Server) proxy(w http.ResponseWriter, r *http.Request, st *site.Site) {

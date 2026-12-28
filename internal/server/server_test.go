@@ -10,10 +10,12 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/redis/go-redis/v9"
 
 	"waitingroom/internal/config"
@@ -436,5 +438,405 @@ func TestStripOwnCookies(t *testing.T) {
 	stripOwnCookies(r)
 	if got := r.Header.Get("Cookie"); got != "a=1; b=2" {
 		t.Fatalf("cookie = %q", got)
+	}
+}
+
+type expireEnv struct {
+	*env
+	upServer *httptest.Server
+	upStatus *atomic.Int32
+	signer   *token.Signer
+}
+
+func setupExpire(t *testing.T, extraYAML string) *expireEnv {
+	t.Helper()
+	var upStatus atomic.Int32
+	upStatus.Store(http.StatusOK)
+	got := make(chan *http.Request, 100)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got <- r.Clone(r.Context())
+		code := int(upStatus.Load())
+		if code == http.StatusFound {
+			w.Header().Set("Location", "/done")
+		}
+		w.WriteHeader(code)
+		_, _ = io.WriteString(w, "upstream:"+r.Host)
+	}))
+	t.Cleanup(up.Close)
+
+	sites, err := config.ParseSites([]byte(`
+sites:
+  - id: site-e
+    hosts: [e.test]
+    upstream: ` + up.URL + `
+    max_active: 1
+    session_idle_ttl: 10m
+    session_max_ttl: 60m
+    session_expire_rules:
+      - pattern: '^/update\?finish(&|$)'
+        grace: 0s
+      - pattern: '^/checkout\?done(&|$)'
+        grace: 15s
+      - pattern: '^/orders/[0-9]+/submit$'
+        methods: [POST]
+        grace: 0s
+` + extraYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mr := miniredis.RunT(t)
+	mr.SetTime(time.Now())
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	m := metrics.New()
+	st := store.New(rdb, m)
+	signer := token.NewSigner(strings.Repeat("k", 32))
+	s := New(Options{
+		Registry: site.NewRegistry(sites), Store: st, Signer: signer,
+		Metrics: m, Log: slog.New(slog.DiscardHandler), AdminToken: "secret",
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
+	})
+	pub := httptest.NewServer(s.Public())
+	in := httptest.NewServer(s.Internal())
+	t.Cleanup(pub.Close)
+	t.Cleanup(in.Close)
+	return &expireEnv{
+		env:      &env{srv: s, public: pub, internal: in, mr: mr, upstream: got},
+		upServer: up,
+		upStatus: &upStatus,
+		signer:   signer,
+	}
+}
+
+func (b *browser) do(method, path, accept string, hdr http.Header) (*http.Response, string) {
+	b.t.Helper()
+	req, _ := http.NewRequest(method, b.base+path, nil)
+	req.Host = b.host
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	for k, vals := range hdr {
+		for _, v := range vals {
+			req.Header.Add(k, v)
+		}
+	}
+	scheme := "http"
+	if strings.EqualFold(req.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	u, _ := url.Parse(scheme + "://" + b.host + path)
+	for _, c := range b.c.Jar.Cookies(u) {
+		req.AddCookie(c)
+	}
+	jar := b.c.Jar
+	b.c.Jar = nil
+	resp, err := b.c.Do(req)
+	b.c.Jar = jar
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	jar.SetCookies(u, resp.Cookies())
+	return resp, string(body)
+}
+
+func sessionSetCookies(resp *http.Response, name string) []*http.Cookie {
+	var out []*http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == name {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func cookieValue(t *testing.T, b *browser, host, name string) string {
+	t.Helper()
+	u, _ := url.Parse("http://" + host + "/")
+	for _, c := range b.c.Jar.Cookies(u) {
+		if c.Name == name {
+			return c.Value
+		}
+	}
+	t.Fatalf("cookie %s not found for %s", name, host)
+	return ""
+}
+
+func TestSessionExpireRuleImmediate(t *testing.T) {
+	e := setupExpire(t, "")
+	alice, bob := e.browser(t, "e.test"), e.browser(t, "e.test")
+
+	resp, _ := alice.get("/", html)
+	if resp.StatusCode != 200 {
+		t.Fatalf("alice enter: %d", resp.StatusCode)
+	}
+	<-e.upstream
+	oldSess := cookieValue(t, alice, "e.test", "wr_session_site-e")
+
+	resp, body := alice.get("/update?finish", html)
+	if resp.StatusCode != 200 || body != "upstream:e.test" {
+		t.Fatalf("alice finish: %d %q", resp.StatusCode, body)
+	}
+	<-e.upstream
+	scs := sessionSetCookies(resp, "wr_session_site-e")
+	if len(scs) != 1 || scs[0].MaxAge >= 0 {
+		t.Fatalf("finish Set-Cookie = %+v; want single deletion cookie", scs)
+	}
+	if v := testutil.ToFloat64(e.srv.Metrics.SessionsExpired.WithLabelValues("site-e")); v != 1 {
+		t.Fatalf("sessions_expired_total = %v, want 1", v)
+	}
+	if v := testutil.ToFloat64(e.srv.Metrics.SessionEarlyExpires.WithLabelValues("site-e")); v != 1 {
+		t.Fatalf("session_early_expires_total = %v, want 1", v)
+	}
+
+	// Slot is free immediately: Bob enters right away.
+	if resp, body := bob.get("/", html); resp.StatusCode != 200 || body != "upstream:e.test" {
+		t.Fatalf("bob enter after alice finish: %d %q", resp.StatusCode, body)
+	}
+	<-e.upstream
+
+	// Replaying Alice's old cookie is rejected while Bob holds the slot.
+	replay := e.browser(t, "e.test")
+	u, _ := url.Parse("http://e.test/")
+	replay.c.Jar.SetCookies(u, []*http.Cookie{{Name: "wr_session_site-e", Value: oldSess}})
+	if resp, _ := replay.get("/browse", html); resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("replay old cookie = %d, want 429", resp.StatusCode)
+	}
+}
+
+func TestSessionExpireRuleGraceAndOldCookieConcurrency(t *testing.T) {
+	e := setupExpire(t, "")
+	base := time.Now().Truncate(time.Second)
+	e.mr.SetTime(base)
+
+	alice, bob := e.browser(t, "e.test"), e.browser(t, "e.test")
+	alice.c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	alice.get("/", html)
+	<-e.upstream
+	oldSess := cookieValue(t, alice, "e.test", "wr_session_site-e")
+
+	e.upStatus.Store(http.StatusFound)
+	resp, _ := alice.get("/checkout?done", html)
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("checkout status = %d, want 302", resp.StatusCode)
+	}
+	<-e.upstream
+	scs := sessionSetCookies(resp, "wr_session_site-e")
+	if len(scs) != 1 || scs[0].MaxAge != 15 {
+		t.Fatalf("grace Set-Cookie = %+v; want single cookie with MaxAge=15", scs)
+	}
+	tok, err := e.signer.Decode(scs[0].Value, token.Session, "site-e")
+	if err != nil {
+		t.Fatalf("decode shortened cookie: %v", err)
+	}
+	if !tok.Time.Equal(base.Add(15 * time.Second)) {
+		t.Fatalf("shortened token Time = %v, want %v", tok.Time, base.Add(15*time.Second))
+	}
+	if v := testutil.ToFloat64(e.srv.Metrics.SessionEarlyExpires.WithLabelValues("site-e")); v != 1 {
+		t.Fatalf("early expires = %v, want 1", v)
+	}
+	if v := testutil.ToFloat64(e.srv.Metrics.SessionsExpired.WithLabelValues("site-e")); v != 0 {
+		t.Fatalf("sessions expired = %v, want 0 during grace", v)
+	}
+
+	// Replay the old cookie 5s later (simulating concurrent sub-resource request).
+	e.mr.SetTime(base.Add(5 * time.Second))
+	e.upStatus.Store(http.StatusOK)
+	replay := e.browser(t, "e.test")
+	u, _ := url.Parse("http://e.test/")
+	replay.c.Jar.SetCookies(u, []*http.Cookie{{Name: "wr_session_site-e", Value: oldSess}})
+	if resp, _ := replay.get("/app.css", "text/css"); resp.StatusCode != 200 {
+		t.Fatalf("old cookie during grace = %d, want 200", resp.StatusCode)
+	}
+	<-e.upstream
+
+	// Hit /checkout?done again during grace: monotonic, counter stays 1.
+	if resp, _ := alice.get("/checkout?done", html); resp.StatusCode != 200 {
+		t.Fatalf("second checkout hit = %d, want 200", resp.StatusCode)
+	}
+	<-e.upstream
+	if v := testutil.ToFloat64(e.srv.Metrics.SessionEarlyExpires.WithLabelValues("site-e")); v != 1 {
+		t.Fatalf("early expires after repeat = %v, want 1", v)
+	}
+
+	// Advance past 15s grace: old cookie fails and Bob gets in.
+	e.mr.SetTime(base.Add(16 * time.Second))
+	if resp, _ := bob.get("/", html); resp.StatusCode != 200 {
+		t.Fatalf("bob enter after grace = %d, want 200", resp.StatusCode)
+	}
+	<-e.upstream
+	if v := testutil.ToFloat64(e.srv.Metrics.SessionsExpired.WithLabelValues("site-e")); v != 1 {
+		t.Fatalf("sessions expired after grace = %v, want 1", v)
+	}
+	if resp, _ := replay.get("/page", html); resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("old cookie after grace = %d, want 429", resp.StatusCode)
+	}
+	if resp, _ := alice.get("/page", html); resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("new cookie after grace = %d, want 429", resp.StatusCode)
+	}
+}
+
+func TestSessionExpireRuleIgnoresNonSuccessAndMethodMismatch(t *testing.T) {
+	e := setupExpire(t, "")
+	alice := e.browser(t, "e.test")
+	alice.get("/", html)
+	<-e.upstream
+
+	for _, code := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
+		e.upStatus.Store(int32(code))
+		resp, _ := alice.get("/update?finish", html)
+		<-e.upstream
+		if resp.StatusCode != code {
+			t.Fatalf("status = %d, want %d", resp.StatusCode, code)
+		}
+		if scs := sessionSetCookies(resp, "wr_session_site-e"); len(scs) != 0 {
+			t.Fatalf("status %d must not modify session cookie: %+v", code, scs)
+		}
+	}
+
+	// Upstream unreachable -> 502 must not expire session.
+	e.upServer.Close()
+	if resp, _ := alice.get("/update?finish", html); resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("closed upstream = %d, want 502", resp.StatusCode)
+	}
+	if v := testutil.ToFloat64(e.srv.Metrics.SessionEarlyExpires.WithLabelValues("site-e")); v != 0 {
+		t.Fatalf("early expires after 4xx/5xx/502 = %v, want 0", v)
+	}
+	active, _, err := e.srv.Store.Stats(t.Context(), "site-e")
+	if err != nil || active != 1 {
+		t.Fatalf("active after failed responses = %d, %v; want 1", active, err)
+	}
+
+	// Method mismatch does not expire; POST does.
+	e2 := setupExpire(t, `
+  - id: site-star
+    hosts: [star.test]
+    upstream: http://127.0.0.1:1
+    max_active: 1
+    session_expire_rules:
+      - pattern: '.*'
+        grace: 0s
+`)
+	user := e2.browser(t, "e.test")
+	user.get("/", html)
+	<-e2.upstream
+	if resp, _ := user.do(http.MethodGet, "/orders/42/submit", html, nil); resp.StatusCode != 200 {
+		t.Fatalf("GET orders submit = %d", resp.StatusCode)
+	}
+	<-e2.upstream
+	if v := testutil.ToFloat64(e2.srv.Metrics.SessionEarlyExpires.WithLabelValues("site-e")); v != 0 {
+		t.Fatalf("method mismatch triggered early expire: %v", v)
+	}
+	if resp, _ := user.do(http.MethodPost, "/orders/42/submit", html, nil); resp.StatusCode != 200 {
+		t.Fatalf("POST orders submit = %d", resp.StatusCode)
+	}
+	<-e2.upstream
+	if v := testutil.ToFloat64(e2.srv.Metrics.SessionEarlyExpires.WithLabelValues("site-e")); v != 1 {
+		t.Fatalf("POST submit did not trigger early expire: %v", v)
+	}
+
+	// /__wr/status must never trigger even a catch-all '.*' rule.
+	star := e2.browser(t, "star.test")
+	if resp, _ := star.get("/__wr/status", "application/json"); resp.StatusCode != 200 {
+		t.Fatalf("status on site-star = %d", resp.StatusCode)
+	}
+	if v := testutil.ToFloat64(e2.srv.Metrics.SessionEarlyExpires.WithLabelValues("site-star")); v != 0 {
+		t.Fatalf("/__wr/status triggered early expire: %v", v)
+	}
+}
+
+func TestSessionExpireRuleDirectAdmitNoDuplicateSetCookie(t *testing.T) {
+	e := setupExpire(t, "")
+
+	// grace: 0s on first request -> zero wr_session_site-e Set-Cookie headers, slot freed.
+	v1 := e.browser(t, "e.test")
+	resp, _ := v1.get("/update?finish", html)
+	if resp.StatusCode != 200 {
+		t.Fatalf("direct immediate = %d", resp.StatusCode)
+	}
+	<-e.upstream
+	if scs := sessionSetCookies(resp, "wr_session_site-e"); len(scs) != 0 {
+		t.Fatalf("direct immediate Set-Cookie = %+v; want none", scs)
+	}
+	if active, _, _ := e.srv.Store.Stats(t.Context(), "site-e"); active != 0 {
+		t.Fatalf("active after direct immediate = %d, want 0", active)
+	}
+
+	// grace: 15s on first request -> exactly one shortened Set-Cookie header.
+	v2 := e.browser(t, "e.test")
+	resp, _ = v2.get("/checkout?done", html)
+	if resp.StatusCode != 200 {
+		t.Fatalf("direct grace = %d", resp.StatusCode)
+	}
+	<-e.upstream
+	scs := sessionSetCookies(resp, "wr_session_site-e")
+	if len(scs) != 1 || scs[0].MaxAge != 15 {
+		t.Fatalf("direct grace Set-Cookie = %+v; want exactly 1 cookie with MaxAge=15", scs)
+	}
+}
+
+func TestSessionExpireRuleRedisDownDoesNot502(t *testing.T) {
+	e := setupExpire(t, "")
+	alice := e.browser(t, "e.test")
+	alice.get("/", html)
+	<-e.upstream
+
+	// Close Redis while Alice already holds a valid signed session cookie.
+	e.mr.Close()
+
+	before := time.Now()
+	resp, body := alice.get("/checkout?done", html)
+	if resp.StatusCode != 200 || body != "upstream:e.test" {
+		t.Fatalf("grace during redis outage = %d %q; want 200", resp.StatusCode, body)
+	}
+	<-e.upstream
+	scs := sessionSetCookies(resp, "wr_session_site-e")
+	if len(scs) != 1 || scs[0].MaxAge > 16 || scs[0].MaxAge <= 0 {
+		t.Fatalf("grace redis-down Set-Cookie = %+v; want shortened cookie", scs)
+	}
+	tok, err := e.signer.Decode(scs[0].Value, token.Session, "site-e")
+	if err != nil || tok.Time.After(before.Add(17*time.Second)) {
+		t.Fatalf("grace redis-down token = %+v, %v", tok, err)
+	}
+
+	resp, body = alice.get("/update?finish", html)
+	if resp.StatusCode != 200 || body != "upstream:e.test" {
+		t.Fatalf("immediate during redis outage = %d %q; want 200", resp.StatusCode, body)
+	}
+	<-e.upstream
+	scs = sessionSetCookies(resp, "wr_session_site-e")
+	if len(scs) != 1 || scs[0].MaxAge >= 0 {
+		t.Fatalf("immediate redis-down Set-Cookie = %+v; want deletion cookie", scs)
+	}
+}
+
+func TestSessionExpireRulePreservesSecureCookieBehindProxy(t *testing.T) {
+	e := setupExpire(t, "")
+	alice := e.browser(t, "e.test")
+	httpsHdr := http.Header{"X-Forwarded-Proto": []string{"https"}}
+	if resp, _ := alice.do(http.MethodGet, "/", html, httpsHdr); resp.StatusCode != 200 {
+		t.Fatalf("alice enter over https = %d", resp.StatusCode)
+	}
+	<-e.upstream
+
+	resp, _ := alice.do(http.MethodGet, "/checkout?done", html, httpsHdr)
+	if resp.StatusCode != 200 {
+		t.Fatalf("checkout over https = %d", resp.StatusCode)
+	}
+	<-e.upstream
+	scs := sessionSetCookies(resp, "wr_session_site-e")
+	if len(scs) != 1 || !scs[0].Secure {
+		t.Fatalf("grace behind https proxy Set-Cookie = %+v; want Secure=true", scs)
+	}
+
+	resp, _ = alice.do(http.MethodGet, "/update?finish", html, httpsHdr)
+	if resp.StatusCode != 200 {
+		t.Fatalf("finish over https = %d", resp.StatusCode)
+	}
+	<-e.upstream
+	scs = sessionSetCookies(resp, "wr_session_site-e")
+	if len(scs) != 1 || !scs[0].Secure || scs[0].MaxAge >= 0 {
+		t.Fatalf("immediate behind https proxy Set-Cookie = %+v; want Secure=true deletion", scs)
 	}
 }

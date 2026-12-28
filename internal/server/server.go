@@ -134,6 +134,20 @@ type verdict struct {
 	state    string
 	position int64  // place in line; 0 = not queued
 	eta      *int64 // estimated seconds until admission; nil = unknown
+	sid      string
+	maxExp   time.Time
+}
+
+type expireCtxKey struct{}
+
+type expireHook struct {
+	w         http.ResponseWriter
+	siteID    string
+	sid       string
+	maxExp    time.Time
+	grace     time.Duration
+	secure    bool
+	hadCookie bool
 }
 
 func (v verdict) admitted() bool { return v.state == stateAdmitted }
@@ -168,6 +182,19 @@ func (s *Server) gate(w http.ResponseWriter, r *http.Request, st *site.Site) {
 		nv = enterAndQueue
 	}
 	if v := s.decide(w, r, st, nv); v.admitted() {
+		if grace, ok := st.MatchExpireRule(r.Method, r.URL.RequestURI()); ok {
+			_, err := r.Cookie(sessionCookie(st.ID()))
+			h := &expireHook{
+				w:         w,
+				siteID:    st.ID(),
+				sid:       v.sid,
+				maxExp:    v.maxExp,
+				grace:     grace,
+				secure:    s.isHTTPS(r),
+				hadCookie: err == nil,
+			}
+			r = r.WithContext(context.WithValue(r.Context(), expireCtxKey{}, h))
+		}
 		s.proxy(w, r, st)
 	} else {
 		s.reject(w, r, st, v)
@@ -187,10 +214,10 @@ func (s *Server) decide(w http.ResponseWriter, r *http.Request, st *site.Site, n
 		if err != nil {
 			// Redis down: a validly signed, unexpired session keeps working.
 			s.Log.Warn("touch failed, trusting signed session", "site", id, "err", err)
-			return verdict{state: stateAdmitted}
+			return verdict{state: stateAdmitted, sid: tok.ID, maxExp: tok.Time}
 		}
 		if alive {
-			return verdict{state: stateAdmitted}
+			return verdict{state: stateAdmitted, sid: tok.ID, maxExp: tok.Time}
 		}
 		s.clearCookie(w, r, sessionCookie(id))
 	}
@@ -244,9 +271,10 @@ func (s *Server) admit(w http.ResponseWriter, r *http.Request, st *site.Site, si
 	s.Metrics.Admitted.WithLabelValues(st.ID(), via).Inc()
 	s.clearCookie(w, r, ticketCookie(st.ID()))
 	maxTTL := time.Duration(st.Cfg.SessionMaxTTL)
-	session := token.Token{Kind: token.Session, Site: st.ID(), ID: sid, Time: now.Add(maxTTL)}
+	maxExp := now.Add(maxTTL)
+	session := token.Token{Kind: token.Session, Site: st.ID(), ID: sid, Time: maxExp}
 	s.setCookie(w, r, sessionCookie(st.ID()), s.Signer.Encode(session), maxTTL)
-	return verdict{state: stateAdmitted}
+	return verdict{state: stateAdmitted, sid: sid, maxExp: maxExp}
 }
 
 // waiting is the verdict for a visitor who can't get in yet. pos is their
@@ -408,11 +436,39 @@ func (s *Server) readToken(r *http.Request, name string, kind token.Kind, site s
 	return t, err == nil
 }
 
+func newSessionCookie(name, value string, maxAge int, secure bool) *http.Cookie {
+	return &http.Cookie{
+		Name: name, Value: value, Path: "/", MaxAge: maxAge,
+		HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode,
+	}
+}
+
 func (s *Server) setCookie(w http.ResponseWriter, r *http.Request, name, value string, ttl time.Duration) {
-	http.SetCookie(w, &http.Cookie{
-		Name: name, Value: value, Path: "/", MaxAge: int(ttl.Seconds()),
-		HttpOnly: true, Secure: s.isHTTPS(r), SameSite: http.SameSiteLaxMode,
-	})
+	http.SetCookie(w, newSessionCookie(name, value, int(ttl.Seconds()), s.isHTTPS(r)))
+}
+
+// replaceSessionCookie removes any pending Set-Cookie header for name on w
+// (for example from a direct admission earlier in this request) and sets c if non-nil.
+func replaceSessionCookie(w http.ResponseWriter, name string, c *http.Cookie) {
+	prefix := name + "="
+	hdr := w.Header()
+	if existing := hdr["Set-Cookie"]; len(existing) > 0 {
+		kept := existing[:0]
+		for _, v := range existing {
+			if strings.HasPrefix(v, prefix) {
+				continue
+			}
+			kept = append(kept, v)
+		}
+		if len(kept) == 0 {
+			hdr.Del("Set-Cookie")
+		} else {
+			hdr["Set-Cookie"] = kept
+		}
+	}
+	if c != nil {
+		http.SetCookie(w, c)
+	}
 }
 
 // clearCookie deletes a cookie the request carries.

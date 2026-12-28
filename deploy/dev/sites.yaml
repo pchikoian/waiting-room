@@ -9,6 +9,11 @@ sites:
     session_idle_ttl: 2m
     session_max_ttl: 10m
     queue_abandon_ttl: 30s
+    # Optional: shorten/expire admitted sessions on matching 2xx/3xx URLs.
+    # session_expire_rules:
+    #   - pattern: '^/update\?finish(&|$)'
+    #     methods: [GET, POST]
+    #     grace: 15s
     waiting_page:
       title: "Site A"          # built-in waiting page, default status 429
   - id: site-b
