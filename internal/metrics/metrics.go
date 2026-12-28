@@ -20,7 +20,8 @@ type Metrics struct {
 	Admitted        *prometheus.CounterVec   // site, via=direct|queue
 	Enqueued        *prometheus.CounterVec   // site
 	Abandoned       *prometheus.CounterVec   // site
-	SessionsExpired *prometheus.CounterVec   // site
+	SessionsExpired     *prometheus.CounterVec   // site
+	SessionEarlyExpires *prometheus.CounterVec   // site
 	Wait            *prometheus.HistogramVec // site
 	ProxyRequests   *prometheus.CounterVec   // site, code=2xx..5xx
 	ProxyDuration   *prometheus.HistogramVec // site
@@ -48,6 +49,9 @@ func New() *Metrics {
 		SessionsExpired: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: ns, Name: "sessions_expired_total", Help: "Active sessions that expired, freeing a slot.",
 		}, []string{"site"}),
+		SessionEarlyExpires: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: ns, Name: "session_early_expires_total", Help: "Active sessions shortened or expired early by a URL expire rule.",
+		}, []string{"site"}),
 		Wait: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: ns, Name: "wait_seconds", Help: "Time from joining the queue to admission.",
 			Buckets: []float64{5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200},
@@ -74,7 +78,7 @@ func New() *Metrics {
 		}, []string{"op"}),
 	}
 	for _, c := range []prometheus.Collector{
-		m.Admitted, m.Enqueued, m.Abandoned, m.SessionsExpired, m.Wait, m.ProxyRequests,
+		m.Admitted, m.Enqueued, m.Abandoned, m.SessionsExpired, m.SessionEarlyExpires, m.Wait, m.ProxyRequests,
 		m.ProxyDuration, m.UpstreamErrors, m.Rejected, m.RedisErrors, m.RedisDuration,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	} {
@@ -90,6 +94,7 @@ func (m *Metrics) InitSite(site string) {
 	m.Enqueued.WithLabelValues(site)
 	m.Abandoned.WithLabelValues(site)
 	m.SessionsExpired.WithLabelValues(site)
+	m.SessionEarlyExpires.WithLabelValues(site)
 	m.UpstreamErrors.WithLabelValues(site)
 	for _, r := range []string{"queued", "full", "paused", "unavailable"} {
 		m.Rejected.WithLabelValues(site, r)
