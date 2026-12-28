@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"math"
 	"net"
@@ -72,7 +73,9 @@ func (s *Server) modifyResponse(resp *http.Response) error {
 		return newSessionCookie(cookieName, "", -1, h.secure)
 	}
 
-	res, err := s.Store.Expire(resp.Request.Context(), h.siteID, h.sid, h.grace)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(resp.Request.Context()), 2*time.Second)
+	defer cancel()
+	res, err := s.Store.Expire(ctx, h.siteID, h.sid, h.grace)
 	if err != nil {
 		s.Log.Warn("expire failed", "site", h.siteID, "err", err)
 		if h.grace <= 0 {

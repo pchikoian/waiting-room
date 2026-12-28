@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -839,4 +840,50 @@ func TestSessionExpireRulePreservesSecureCookieBehindProxy(t *testing.T) {
 	if len(scs) != 1 || !scs[0].Secure || scs[0].MaxAge >= 0 {
 		t.Fatalf("immediate behind https proxy Set-Cookie = %+v; want Secure=true deletion", scs)
 	}
+}
+
+type cancelAfterResponseRT struct {
+	base http.RoundTripper
+}
+
+func (rt cancelAfterResponseRT) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := rt.base.RoundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(resp.Request.Context())
+	cancel() // simulate client disconnecting right as upstream sends 2xx headers
+	resp.Request = resp.Request.WithContext(ctx)
+	return resp, nil
+}
+
+func TestSessionExpireRuleCompletesAfterClientCancel(t *testing.T) {
+	e := setupExpire(t, "")
+	e.srv.Transport = cancelAfterResponseRT{base: http.DefaultTransport}
+	// Rebuild proxies with the custom Transport.
+	for _, st := range e.srv.Registry.All() {
+		e.srv.proxies[st.ID()] = e.srv.newProxy(st)
+	}
+
+	alice, bob := e.browser(t, "e.test"), e.browser(t, "e.test")
+	if resp, _ := alice.get("/", html); resp.StatusCode != 200 {
+		t.Fatalf("alice enter = %d", resp.StatusCode)
+	}
+	<-e.upstream
+
+	if resp, _ := alice.get("/update?finish", html); resp.StatusCode != 200 {
+		t.Fatalf("alice finish = %d", resp.StatusCode)
+	}
+	<-e.upstream
+
+	if v := testutil.ToFloat64(e.srv.Metrics.RedisErrors.WithLabelValues("expire")); v != 0 {
+		t.Fatalf("redis expire errors = %v, want 0", v)
+	}
+	if v := testutil.ToFloat64(e.srv.Metrics.SessionEarlyExpires.WithLabelValues("site-e")); v != 1 {
+		t.Fatalf("session_early_expires_total = %v, want 1", v)
+	}
+	if resp, _ := bob.get("/", html); resp.StatusCode != 200 {
+		t.Fatalf("bob enter after canceled finish = %d, want 200", resp.StatusCode)
+	}
+	<-e.upstream
 }
