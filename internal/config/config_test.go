@@ -135,3 +135,59 @@ func TestLoadSitesMissingFile(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+func TestParseSitesExpireRules(t *testing.T) {
+	sites, err := ParseSites([]byte(`
+sites:
+  - id: tickets-a
+    hosts: [a.test]
+    upstream: http://a:80
+    max_active: 10
+    session_expire_rules:
+      - pattern: '^/update\?finish(&|$)'
+        methods: [" get ", "post"]
+        grace: 15s
+      - pattern: '^/logout$'
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := sites[0].SessionExpireRules
+	if len(rules) != 2 {
+		t.Fatalf("got %d rules, want 2", len(rules))
+	}
+	if rules[0].Re == nil || !rules[0].Re.MatchString("/update?finish") ||
+		len(rules[0].Methods) != 2 || rules[0].Methods[0] != "GET" || rules[0].Methods[1] != "POST" ||
+		time.Duration(rules[0].Grace) != 15*time.Second {
+		t.Errorf("rule[0] = %+v", rules[0])
+	}
+	if rules[1].Re == nil || len(rules[1].Methods) != 0 || rules[1].Grace != 0 {
+		t.Errorf("rule[1] = %+v", rules[1])
+	}
+
+	bad := map[string]string{
+		"empty method": `
+sites:
+  - id: a
+    hosts: [a.test]
+    upstream: http://a:80
+    max_active: 1
+    session_expire_rules:
+      - pattern: '^/done$'
+        methods: [""]`,
+		"unknown field in rule": `
+sites:
+  - id: a
+    hosts: [a.test]
+    upstream: http://a:80
+    max_active: 1
+    session_expire_rules:
+      - pattern: '^/done$'
+        extra: true`,
+	}
+	for name, y := range bad {
+		if _, err := ParseSites([]byte(y)); err == nil {
+			t.Errorf("%s: expected validation error", name)
+		}
+	}
+}

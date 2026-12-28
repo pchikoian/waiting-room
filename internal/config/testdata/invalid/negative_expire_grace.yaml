@@ -1,0 +1,8 @@
+sites:
+  - id: site-a
+    hosts: [a.test]
+    upstream: "http://a:80"
+    max_active: 10
+    session_expire_rules:
+      - pattern: "^/done$"
+        grace: -1s
