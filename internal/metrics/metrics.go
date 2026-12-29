@@ -17,18 +17,18 @@ const ns = "waiting_room"
 type Metrics struct {
 	Registry *prometheus.Registry
 
-	Admitted        *prometheus.CounterVec   // site, via=direct|queue
-	Enqueued        *prometheus.CounterVec   // site
-	Abandoned       *prometheus.CounterVec   // site
+	Admitted            *prometheus.CounterVec   // site, via=direct|queue
+	Enqueued            *prometheus.CounterVec   // site
+	Abandoned           *prometheus.CounterVec   // site
 	SessionsExpired     *prometheus.CounterVec   // site
 	SessionEarlyExpires *prometheus.CounterVec   // site
-	Wait            *prometheus.HistogramVec // site
-	ProxyRequests   *prometheus.CounterVec   // site, code=2xx..5xx
-	ProxyDuration   *prometheus.HistogramVec // site
-	UpstreamErrors  *prometheus.CounterVec   // site
-	Rejected        *prometheus.CounterVec   // site, reason=queued|full|paused|unavailable|unknown_host
-	RedisErrors     *prometheus.CounterVec   // op
-	RedisDuration   *prometheus.HistogramVec // op
+	Wait                *prometheus.HistogramVec // site
+	ProxyRequests       *prometheus.CounterVec   // site, code=2xx..5xx
+	ProxyDuration       *prometheus.HistogramVec // site
+	UpstreamErrors      *prometheus.CounterVec   // site
+	Rejected            *prometheus.CounterVec   // site, reason=queued|full|paused|unavailable|unknown_host
+	RedisErrors         *prometheus.CounterVec   // op
+	RedisDuration       *prometheus.HistogramVec // op
 }
 
 // New creates and registers all metrics, plus Go runtime and process collectors.

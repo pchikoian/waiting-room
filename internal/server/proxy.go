@@ -44,7 +44,7 @@ func (s *Server) newProxy(st *site.Site) *httputil.ReverseProxy {
 		},
 		ModifyResponse: s.modifyResponse,
 		Transport:      s.Transport,
-		FlushInterval: -1, // stream responses (SSE, long polling) immediately
+		FlushInterval:  -1, // stream responses (SSE, long polling) immediately
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if errors.Is(err, r.Context().Err()) {
 				return // client went away
