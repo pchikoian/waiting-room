@@ -81,6 +81,19 @@ sites:
 - **`max_active`:** set it to what the ticket system can comfortably handle.
 - **`admit_rate_per_min`:** stops a flood of users the moment slots open, and
   drives the estimated wait.
+- **`session_expire_rules` (optional):** free slots early when an admitted user
+  hits a completion URL and the ticket system responds with `2xx`/`3xx`. Rules
+  use Go regexes matched against `path?query`, with optional `methods` and
+  `grace` (default `0s` = immediate expiry; e.g. `15s` lets follow-up assets or
+  redirects finish without extending the session):
+
+  ```yaml
+  session_expire_rules:
+    - pattern: '^/update\?finish(&|$)'
+      methods: [GET, POST]   # optional
+      grace: 15s             # optional; default 0s
+  ```
+
 - A host can belong to only one site. Requests for unknown hosts get a 404.
 
 ### Waiting page: built-in or your own
@@ -193,6 +206,7 @@ curl -s localhost:9082/metrics | grep '^waiting_room_'                          
 | `waiting_room_active_sessions` | users inside, per site |
 | `waiting_room_queue_length` | users waiting, per site |
 | `waiting_room_admitted_total{via="direct\|queue"}` | admissions |
+| `waiting_room_session_early_expires_total` | sessions shortened or expired early by `session_expire_rules` |
 | `waiting_room_wait_seconds` | time from joining the queue to admission |
 | `waiting_room_rejected_total{reason}` | waiting page / turned away (`queued`, `full`, `paused`, `unavailable`, `unknown_host`) |
 | `waiting_room_proxy_requests_total{code}` | ticket system responses by status class |

@@ -121,20 +121,30 @@ type WaitingPage struct {
 	Redirect *url.URL `yaml:"-"`
 }
 
+// SessionExpireRule expires or shortens an active session when a request
+// matches Pattern (and Methods, if non-empty) and the upstream returns 2xx/3xx.
+type SessionExpireRule struct {
+	Pattern string         `yaml:"pattern"`
+	Methods []string       `yaml:"methods"`
+	Grace   Duration       `yaml:"grace"`
+	Re      *regexp.Regexp `yaml:"-"`
+}
+
 // Site is one protected site.
 type Site struct {
-	ID              string      `yaml:"id"`
-	Hosts           []string    `yaml:"hosts"`
-	Upstream        string      `yaml:"upstream"`
-	PreserveHost    *bool       `yaml:"preserve_host"` // default true
-	MaxActive       int         `yaml:"max_active"`
-	AdmitRatePerMin float64     `yaml:"admit_rate_per_min"` // 0 = no rate limit
-	AdmitBurst      int         `yaml:"admit_burst"`
-	Paused          bool        `yaml:"paused"` // hold everyone in the queue (no admissions)
-	SessionIdleTTL  Duration    `yaml:"session_idle_ttl"`
-	SessionMaxTTL   Duration    `yaml:"session_max_ttl"`
-	QueueAbandonTTL Duration    `yaml:"queue_abandon_ttl"`
-	WaitingPage     WaitingPage `yaml:"waiting_page"`
+	ID                 string              `yaml:"id"`
+	Hosts              []string            `yaml:"hosts"`
+	Upstream           string              `yaml:"upstream"`
+	PreserveHost       *bool               `yaml:"preserve_host"` // default true
+	MaxActive          int                 `yaml:"max_active"`
+	AdmitRatePerMin    float64             `yaml:"admit_rate_per_min"` // 0 = no rate limit
+	AdmitBurst         int                 `yaml:"admit_burst"`
+	Paused             bool                `yaml:"paused"` // hold everyone in the queue (no admissions)
+	SessionIdleTTL     Duration            `yaml:"session_idle_ttl"`
+	SessionMaxTTL      Duration            `yaml:"session_max_ttl"`
+	QueueAbandonTTL    Duration            `yaml:"queue_abandon_ttl"`
+	WaitingPage        WaitingPage         `yaml:"waiting_page"`
+	SessionExpireRules []SessionExpireRule `yaml:"session_expire_rules"`
 
 	UpstreamURL *url.URL `yaml:"-"`
 }
@@ -146,7 +156,10 @@ type file struct {
 	Sites []Site `yaml:"sites"`
 }
 
-var siteIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+var (
+	siteIDRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+	httpMethodRe = regexp.MustCompile(`^[A-Z]+$`)
+)
 
 // MinAbandonTTL must comfortably exceed the waiting page's poll interval (~5s).
 const MinAbandonTTL = 15 * time.Second
@@ -248,6 +261,27 @@ func (s *Site) validate(bad func(format string, args ...any)) {
 			bad("waiting_page.redirect_url must not be on the site's own host (redirect loop)")
 		default:
 			wp.Redirect = ru
+		}
+	}
+
+	for j := range s.SessionExpireRules {
+		r := &s.SessionExpireRules[j]
+		if r.Pattern == "" {
+			bad("session_expire_rules[%d]: pattern must not be empty", j)
+		} else if re, err := regexp.Compile(r.Pattern); err != nil {
+			bad("session_expire_rules[%d]: invalid pattern %q: %v", j, r.Pattern, err)
+		} else {
+			r.Re = re
+		}
+		for k, m := range r.Methods {
+			m = strings.ToUpper(strings.TrimSpace(m))
+			r.Methods[k] = m
+			if !httpMethodRe.MatchString(m) {
+				bad("session_expire_rules[%d].methods[%d]: invalid HTTP method %q", j, k, m)
+			}
+		}
+		if r.Grace < 0 || (r.Grace > 0 && time.Duration(r.Grace) < time.Millisecond) || r.Grace > s.SessionMaxTTL {
+			bad("session_expire_rules[%d]: grace must be 0 or between 1ms and session_max_ttl", j)
 		}
 	}
 }

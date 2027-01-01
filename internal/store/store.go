@@ -38,6 +38,16 @@ type Result struct {
 	Now       time.Time
 }
 
+// ExpireResult is the outcome of Expire.
+type ExpireResult struct {
+	Found     bool
+	Removed   bool
+	Shortened bool
+	Changed   bool
+	ExpiresAt time.Time
+	Now       time.Time
+}
+
 // Observer receives Redis call timings (implemented by metrics).
 type Observer interface {
 	ObserveRedis(op string, d time.Duration, err error)
@@ -54,7 +64,12 @@ func New(rdb redis.UniversalClient, obs Observer) *Store { return &Store{rdb: rd
 
 func keys(site string) []string {
 	p := "wr:{" + site + "}:"
-	return []string{p + "active", p + "queue", p + "queue:seen", p + "rate", p + "seq"}
+	return []string{p + "active", p + "queue", p + "queue:seen", p + "rate", p + "seq", p + "active:cap"}
+}
+
+func activeKeys(site string) []string {
+	p := "wr:{" + site + "}:"
+	return []string{p + "active", p + "active:cap"}
 }
 
 // prelude: clock, arguments, cleanup of expired sessions and abandoned
@@ -62,7 +77,7 @@ func keys(site string) []string {
 const prelude = `
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-local active, queue, seen, rate, seq = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
+local active, queue, seen, rate, seq, cap = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6]
 local max_active   = tonumber(ARGV[1])
 local rate_per_min = tonumber(ARGV[2])
 local burst        = tonumber(ARGV[3])
@@ -73,6 +88,7 @@ local session_ms   = tonumber(ARGV[7])
 local ticket       = ARGV[8]
 
 local expired = redis.call('ZREMRANGEBYSCORE', active, '-inf', now)
+redis.call('ZREMRANGEBYSCORE', cap, '-inf', now)
 local stale = redis.call('ZRANGEBYSCORE', seen, '-inf', now - abandon_ms, 'LIMIT', 0, 500)
 for i = 1, #stale do
   redis.call('ZREM', queue, stale[i])
@@ -134,19 +150,57 @@ end
 return {0, rank + 1, expired, abandoned, now}
 `)
 
-// touchScript: extend an active session; returns 0 if it already expired.
+// touchScript: extend an active session, honoring any grace-period cap in KEYS[2];
+// returns 0 if it already expired.
 var touchScript = redis.NewScript(`
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
 if not score or tonumber(score) <= now then return 0 end
-local exp = math.min(now + tonumber(ARGV[2]), tonumber(ARGV[3]))
+local max_exp = tonumber(ARGV[3])
+local cap = redis.call('ZSCORE', KEYS[2], ARGV[1])
+if cap then
+  max_exp = math.min(max_exp, tonumber(cap))
+end
+local exp = math.min(now + tonumber(ARGV[2]), max_exp)
 if exp <= now then
   redis.call('ZREM', KEYS[1], ARGV[1])
+  redis.call('ZREM', KEYS[2], ARGV[1])
   return 0
 end
 redis.call('ZADD', KEYS[1], exp, ARGV[1])
 return 1
+`)
+
+// expireScript: remove a session immediately (grace <= 0) or monotonically cap
+// its expiry in both active (KEYS[1]) and active:cap (KEYS[2]).
+var expireScript = redis.NewScript(`
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local active, cap, sid = KEYS[1], KEYS[2], ARGV[1]
+local grace_ms = tonumber(ARGV[2])
+local score = redis.call('ZSCORE', active, sid)
+if not score or tonumber(score) <= now then
+  return {0, 0, 0, now}
+end
+if grace_ms <= 0 then
+  redis.call('ZREM', active, sid)
+  redis.call('ZREM', cap, sid)
+  return {1, 0, 1, now}
+end
+local cur = tonumber(score)
+local new_exp = math.min(cur, now + grace_ms)
+local existing_cap = redis.call('ZSCORE', cap, sid)
+if existing_cap then
+  new_exp = math.min(new_exp, tonumber(existing_cap))
+end
+local changed = 0
+if not existing_cap or new_exp < cur or (existing_cap and new_exp < tonumber(existing_cap)) then
+  changed = 1
+end
+redis.call('ZADD', active, new_exp, sid)
+redis.call('ZADD', cap, new_exp, sid)
+return {2, new_exp, changed, now}
 `)
 
 // statsScript: live active sessions and queue length.
@@ -203,16 +257,41 @@ func (s *Store) decide(ctx context.Context, op string, sc *redis.Script, site st
 	}, nil
 }
 
-// Touch extends session sid by idle, never past maxExp. It reports false if
-// the session no longer exists or has expired.
+// Touch extends session sid by idle, never past maxExp or any grace cap.
+// It reports false if the session no longer exists or has expired.
 func (s *Store) Touch(ctx context.Context, site, sid string, idle time.Duration, maxExp time.Time) (bool, error) {
 	start := time.Now()
-	n, err := touchScript.Run(ctx, s.rdb, keys(site)[:1], sid, idle.Milliseconds(), maxExp.UnixMilli()).Int64()
+	n, err := touchScript.Run(ctx, s.rdb, activeKeys(site), sid, idle.Milliseconds(), maxExp.UnixMilli()).Int64()
 	s.observe("touch", start, err)
 	if err != nil {
 		return false, fmt.Errorf("store touch: %w", err)
 	}
 	return n == 1, nil
+}
+
+// Expire removes session sid immediately when grace <= 0, or monotonically caps
+// its remaining expiry to now+grace in both active and active:cap.
+func (s *Store) Expire(ctx context.Context, site, sid string, grace time.Duration) (ExpireResult, error) {
+	start := time.Now()
+	v, err := expireScript.Run(ctx, s.rdb, activeKeys(site), sid, grace.Milliseconds()).Int64Slice()
+	s.observe("expire", start, err)
+	if err != nil {
+		return ExpireResult{}, fmt.Errorf("store expire: %w", err)
+	}
+	if len(v) != 4 {
+		return ExpireResult{}, fmt.Errorf("store expire: unexpected reply %v", v)
+	}
+	res := ExpireResult{
+		Found:     v[0] != 0,
+		Removed:   v[0] == 1,
+		Shortened: v[0] == 2,
+		Changed:   v[2] == 1,
+		Now:       time.UnixMilli(v[3]),
+	}
+	if v[1] > 0 {
+		res.ExpiresAt = time.UnixMilli(v[1])
+	}
+	return res, nil
 }
 
 // Stats returns the number of live active sessions and queued tickets.

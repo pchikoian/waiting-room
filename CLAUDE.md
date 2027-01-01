@@ -36,6 +36,10 @@ fairly (FIFO).
       session_idle_ttl: 10m
       session_max_ttl: 60m
       queue_abandon_ttl: 60s
+      session_expire_rules:      # optional: shorten/expire session on matching 2xx/3xx URLs
+        - pattern: '^/update\?finish(&|$)'
+          methods: [GET, POST]   # optional; omitted/empty = all methods
+          grace: 15s             # optional; default 0s (immediate expire)
       waiting_page:              # optional per-site branding
         title: "Tickets A"
   ```
@@ -78,6 +82,10 @@ The path prefix `/__wr/` is reserved for the waiting room and never proxied.
 
 - Active session expires after `SESSION_IDLE_TTL` without requests, and always
   after `SESSION_MAX_TTL` from admission, whichever comes first. Expiry frees a slot.
+- Optional per-site `session_expire_rules` match `r.URL.RequestURI()` with Go RE2
+  regexes (and optional `methods`). On upstream `2xx`/`3xx`, `grace: 0s` removes
+  the session immediately and `grace > 0s` monotonically caps it in
+  `wr:{site}:active` and `wr:{site}:active:cap` (shortest matching rule wins).
 - Queue tickets not polled for `QUEUE_ABANDON_TTL` are dropped (user left).
 - Cookies are HMAC-signed with `COOKIE_SECRET` (shared by all instances).
   `wr_session` carries its max-expiry time so it can be checked without Redis.
@@ -92,6 +100,7 @@ Every key is namespaced by site with a hash tag, `wr:{<site>}:...`, so one
 site's keys stay together if Redis Cluster is used later.
 
 - `wr:{site}:active`: ZSET, member = session id, score = expiry time (unix ms)
+- `wr:{site}:active:cap`: ZSET, member = session id, score = grace-period hard cap (unix ms)
 - `wr:{site}:queue`: ZSET, member = ticket id, score = sequence from `INCR wr:{site}:seq` (FIFO)
 - `wr:{site}:queue:seen`: ZSET, ticket id → last poll time (for abandoning)
 - `wr:{site}:rate`: HASH token bucket `{tokens, ts}`
@@ -162,6 +171,7 @@ kept low-cardinality: `site`, plus a small fixed set (`via`, `code` class,
 | `waiting_room_enqueued_total` | counter | site | Users who had to queue |
 | `waiting_room_abandoned_total` | counter | site | Queue tickets dropped for not polling |
 | `waiting_room_sessions_expired_total` | counter | site | Active sessions expired (slot freed) |
+| `waiting_room_session_early_expires_total` | counter | site | Active sessions shortened or expired early by a URL expire rule |
 | `waiting_room_wait_seconds` | histogram | site | Time from enqueue to admission |
 | `waiting_room_proxy_requests_total` | counter | site, code=`2xx`..`5xx` | Requests proxied to upstream |
 | `waiting_room_proxy_duration_seconds` | histogram | site | Upstream response time |

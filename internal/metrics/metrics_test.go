@@ -24,6 +24,25 @@ func TestInitSiteCreatesZeroSeries(t *testing.T) {
 	if n := testutil.CollectAndCount(m.Rejected); n != 4 {
 		t.Errorf("rejected series = %d, want 4", n)
 	}
+	if v := testutil.ToFloat64(m.SessionEarlyExpires.WithLabelValues("concert-hall")); v != 0 {
+		t.Fatalf("session_early_expires = %v, want 0", v)
+	}
+	if n := testutil.CollectAndCount(m.SessionEarlyExpires); n != 1 {
+		t.Errorf("session_early_expires series = %d, want 1", n)
+	}
+	fams, err := m.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, f := range fams {
+		if f.GetName() == "waiting_room_session_early_expires_total" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("metric waiting_room_session_early_expires_total not registered")
+	}
 }
 
 func TestObserveRedis(t *testing.T) {

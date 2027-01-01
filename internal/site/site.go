@@ -3,6 +3,8 @@
 package site
 
 import (
+	"slices"
+	"strings"
 	"time"
 
 	"waitingroom/internal/config"
@@ -35,6 +37,29 @@ func (s *Site) Params() store.Params {
 		MaxTTL:     time.Duration(s.Cfg.SessionMaxTTL),
 		AbandonTTL: time.Duration(s.Cfg.QueueAbandonTTL),
 	}
+}
+
+// MatchExpireRule checks all session_expire_rules against method and
+// requestURI, returning the shortest grace duration among all matching rules.
+func (s *Site) MatchExpireRule(method, requestURI string) (grace time.Duration, ok bool) {
+	if len(s.Cfg.SessionExpireRules) == 0 {
+		return 0, false
+	}
+	m := strings.ToUpper(method)
+	for _, r := range s.Cfg.SessionExpireRules {
+		if len(r.Methods) > 0 && !slices.Contains(r.Methods, m) {
+			continue
+		}
+		if !r.Re.MatchString(requestURI) {
+			continue
+		}
+		g := time.Duration(r.Grace)
+		if !ok || g < grace {
+			grace = g
+			ok = true
+		}
+	}
+	return grace, ok
 }
 
 // Registry looks sites up by host or id.

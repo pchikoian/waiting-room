@@ -232,3 +232,135 @@ func mustEnterSite(t *testing.T, s *Store, site string, p Params, sid, tid strin
 	}
 	return res
 }
+
+func TestExpireImmediateRemovesSessionAndFreesSlot(t *testing.T) {
+	s, _ := newStore(t)
+	ctx := context.Background()
+	p := params(1, 0, 1)
+
+	mustEnter(t, s, p, "s0", "t0")
+	mustEnter(t, s, p, "s1", "t1") // queued
+
+	res, err := s.Expire(ctx, "a", "s0", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Found || !res.Removed || res.Shortened || !res.Changed {
+		t.Fatalf("expire = %+v; want found, removed, changed", res)
+	}
+	active, queued, err := s.Stats(ctx, "a")
+	if err != nil || active != 0 || queued != 1 {
+		t.Fatalf("stats = %d,%d,%v; want 0,1,nil", active, queued, err)
+	}
+	if ok, err := s.Touch(ctx, "a", "s0", time.Minute, res.Now.Add(10*time.Minute)); err != nil || ok {
+		t.Fatalf("touch after immediate expire = %v, %v; want false, nil", ok, err)
+	}
+	pollRes, err := s.Poll(ctx, "a", p, "n1", "t1")
+	if err != nil || !pollRes.Admitted || pollRes.Expired != 0 {
+		t.Fatalf("poll = %+v, %v; want admitted with 0 expired (no double count)", pollRes, err)
+	}
+	again, err := s.Expire(ctx, "a", "s0", 0)
+	if err != nil || again.Found {
+		t.Fatalf("second expire = %+v, %v; want not found", again, err)
+	}
+}
+
+func TestExpireGraceCapsTouchEvenWithOldCookieMaxExp(t *testing.T) {
+	s, c := newStore(t)
+	ctx := context.Background()
+	p := params(1, 0, 1) // IdleTTL 1m, MaxTTL 10m
+
+	entered := mustEnter(t, s, p, "s0", "t0")
+	maxExp := entered.Now.Add(10 * time.Minute)
+
+	exp, err := s.Expire(ctx, "a", "s0", 15*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantExp := entered.Now.Add(15 * time.Second)
+	if !exp.Found || exp.Removed || !exp.Shortened || !exp.Changed || !exp.ExpiresAt.Equal(wantExp) {
+		t.Fatalf("expire = %+v; want shortened & changed at %v", exp, wantExp)
+	}
+
+	// Simulate a concurrent request arriving 10s later with the old 10m cookie.
+	c.FastForward(10 * time.Second)
+	if ok, err := s.Touch(ctx, "a", "s0", time.Minute, maxExp); err != nil || !ok {
+		t.Fatalf("touch inside grace = %v, %v; want true", ok, err)
+	}
+
+	// 16s after Expire (only 6s after Touch): must NOT have extended past cap.
+	c.FastForward(6 * time.Second)
+	if ok, err := s.Touch(ctx, "a", "s0", time.Minute, maxExp); err != nil || ok {
+		t.Fatalf("touch past grace = %v, %v; want false", ok, err)
+	}
+
+	// Prelude cleanup removes s0 from both active and active:cap.
+	next := mustEnter(t, s, p, "s1", "t1")
+	if !next.Admitted || next.Expired != 1 {
+		t.Fatalf("enter after grace = %+v; want admitted with 1 expired", next)
+	}
+	if members, err := c.mr.ZMembers("wr:{a}:active:cap"); err == nil && len(members) != 0 {
+		t.Fatalf("active:cap not cleaned: %v", members)
+	}
+}
+
+func TestExpireGraceMonotonicAndTightening(t *testing.T) {
+	s, c := newStore(t)
+	ctx := context.Background()
+	p := params(1, 0, 1) // IdleTTL 1m
+
+	entered := mustEnter(t, s, p, "s0", "t0")
+	t0 := entered.Now
+
+	first, err := s.Expire(ctx, "a", "s0", 30*time.Second)
+	if err != nil || !first.Changed || !first.ExpiresAt.Equal(t0.Add(30*time.Second)) {
+		t.Fatalf("first expire = %+v, %v", first, err)
+	}
+
+	// Refreshing completion page 5s later must not extend or count as changed.
+	c.FastForward(5 * time.Second)
+	repeat, err := s.Expire(ctx, "a", "s0", 30*time.Second)
+	if err != nil || !repeat.Found || !repeat.Shortened || repeat.Changed || !repeat.ExpiresAt.Equal(t0.Add(30*time.Second)) {
+		t.Fatalf("repeat expire = %+v, %v; want unchanged at %v", repeat, err, t0.Add(30*time.Second))
+	}
+
+	// Tighter grace rule shortens the cap.
+	tight, err := s.Expire(ctx, "a", "s0", 5*time.Second)
+	if err != nil || !tight.Changed || !tight.ExpiresAt.Equal(t0.Add(10*time.Second)) {
+		t.Fatalf("tight expire = %+v, %v; want changed at %v", tight, err, t0.Add(10*time.Second))
+	}
+
+	// Immediate rule removes from both active and active:cap.
+	now, err := s.Expire(ctx, "a", "s0", 0)
+	if err != nil || !now.Removed || !now.Changed {
+		t.Fatalf("immediate expire = %+v, %v", now, err)
+	}
+	if members, err := c.mr.ZMembers("wr:{a}:active:cap"); err == nil && len(members) != 0 {
+		t.Fatalf("active:cap still holds members after immediate expire: %v", members)
+	}
+}
+
+func TestExpireGraceNeverExtendsShorterRemainingIdle(t *testing.T) {
+	s, c := newStore(t)
+	ctx := context.Background()
+	p := Params{
+		Limits:  Limits{MaxActive: 1, AdmitBurst: 1},
+		IdleTTL: 20 * time.Second, MaxTTL: 10 * time.Minute, AbandonTTL: 30 * time.Second,
+	}
+
+	entered := mustEnter(t, s, p, "s0", "t0")
+	c.FastForward(15 * time.Second) // only 5s left
+
+	res, err := s.Expire(ctx, "a", "s0", 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantExp := entered.Now.Add(20 * time.Second)
+	if !res.Shortened || !res.Changed || !res.ExpiresAt.Equal(wantExp) {
+		t.Fatalf("expire = %+v; want newly capped & changed at %v", res, wantExp)
+	}
+	c.FastForward(6 * time.Second)
+	if ok, err := s.Touch(ctx, "a", "s0", p.IdleTTL, entered.Now.Add(p.MaxTTL)); err != nil || ok {
+		t.Fatalf("touch after remaining idle = %v, %v; want false", ok, err)
+	}
+}
