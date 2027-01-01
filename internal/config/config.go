@@ -280,8 +280,8 @@ func (s *Site) validate(bad func(format string, args ...any)) {
 				bad("session_expire_rules[%d].methods[%d]: invalid HTTP method %q", j, k, m)
 			}
 		}
-		if r.Grace < 0 || r.Grace > s.SessionMaxTTL {
-			bad("session_expire_rules[%d]: grace must be between 0 and session_max_ttl", j)
+		if r.Grace < 0 || (r.Grace > 0 && time.Duration(r.Grace) < time.Millisecond) || r.Grace > s.SessionMaxTTL {
+			bad("session_expire_rules[%d]: grace must be 0 or between 1ms and session_max_ttl", j)
 		}
 	}
 }

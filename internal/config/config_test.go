@@ -148,13 +148,15 @@ sites:
         methods: [" get ", "post"]
         grace: 15s
       - pattern: '^/logout$'
+      - pattern: '^/fast$'
+        grace: 1ms
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
 	rules := sites[0].SessionExpireRules
-	if len(rules) != 2 {
-		t.Fatalf("got %d rules, want 2", len(rules))
+	if len(rules) != 3 {
+		t.Fatalf("got %d rules, want 3", len(rules))
 	}
 	if rules[0].Re == nil || !rules[0].Re.MatchString("/update?finish") ||
 		len(rules[0].Methods) != 2 || rules[0].Methods[0] != "GET" || rules[0].Methods[1] != "POST" ||
@@ -163,6 +165,9 @@ sites:
 	}
 	if rules[1].Re == nil || len(rules[1].Methods) != 0 || rules[1].Grace != 0 {
 		t.Errorf("rule[1] = %+v", rules[1])
+	}
+	if rules[2].Re == nil || time.Duration(rules[2].Grace) != time.Millisecond {
+		t.Errorf("rule[2] = %+v", rules[2])
 	}
 
 	bad := map[string]string{
